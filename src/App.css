@@ -1,4 +1,4 @@
-/* TimeShift UI v0.1 — тёмная тема, компактно, без зависимостей */
+/* TimeShift UI v0.4 — тёмная тема, компактная панель ~400 px, без зависимостей */
 
 :root {
   --bg: #14161a;
@@ -12,10 +12,28 @@
   --warn: #d29922;
   --border: #2d323b;
   --danger: #c93c37;
+  /* Нативные части контролов (чекбокс, календарь, список select) — тёмные. */
+  color-scheme: dark;
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* Вид контролов задаём сами: системная кнопка поверх тёмной темы светлая. */
+button,
+input,
+select,
+textarea {
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+input[type="checkbox"],
+input[type="radio"],
+input[type="date"] {
+  appearance: auto;
+  -webkit-appearance: auto;
 }
 
 body {
@@ -23,7 +41,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font:
-    14px/1.45 -apple-system,
+    13px/1.4 -apple-system,
     BlinkMacSystemFont,
     "Segoe UI",
     Roboto,
@@ -41,26 +59,47 @@ button {
 }
 
 input,
-select {
+select,
+textarea {
   background: var(--card2);
   border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 6px 9px;
+  border-radius: 6px;
+  padding: 5px 8px;
   outline: none;
+  min-width: 0;
 }
 
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: var(--accent);
+}
+
+/* Селект без системной стрелки — стрелку рисуем сами. */
+select {
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa0a8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 10px 6px;
+  cursor: default;
+}
+
+textarea {
+  width: 100%;
+  resize: vertical;
+  user-select: text;
 }
 
 button {
   background: var(--card2);
   border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 6px 12px;
+  border-radius: 6px;
+  padding: 5px 10px;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
 }
 
 button:hover:not(:disabled) {
@@ -87,6 +126,38 @@ button.danger {
   color: #f2b8b5;
 }
 
+button.small-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+/* Действие внутри строки списка: не конкурирует с текстом строки. */
+button.row-btn {
+  padding: 0 7px;
+  line-height: 20px;
+  font-size: 12px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+button.row-btn:hover:not(:disabled) {
+  background: var(--card2);
+  color: var(--text);
+}
+
+/* Помидорка по задаче идёт: на месте ▶ — живой отсчёт, ведёт на таймер. */
+button.row-btn.live {
+  color: #f6b7ac;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+button.row-btn.live.paused {
+  color: var(--muted);
+}
+
 .loading {
   display: grid;
   place-items: center;
@@ -95,73 +166,136 @@ button.danger {
 }
 
 .app {
-  max-width: 880px;
-  margin: 0 auto;
-  padding: 14px 18px 40px;
+  padding: 8px 10px 24px;
 }
+
+/* --------------------------------------------------------------------------
+   Шапка: вкладки и кнопка «поверх остальных окон»
+   -------------------------------------------------------------------------- */
 
 .topbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
+  gap: 6px;
+  margin-bottom: 8px;
 }
 
 .topbar nav {
   display: flex;
-  gap: 6px;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
 }
 
 .tab {
-  border: none;
+  border-color: transparent;
   background: transparent;
   color: var(--muted);
-  padding: 7px 12px;
+  padding: 5px 8px;
+  white-space: nowrap;
+}
+
+.tab:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
 }
 
 .tab.active {
   background: var(--card2);
+  border-color: var(--border);
   color: var(--text);
 }
 
-.db {
+.tab .dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: top;
+}
+
+/* Отсчёт на вкладке «Таймер» при открытом другом экране. */
+.tab-clock {
+  margin-left: 4px;
   font-size: 12px;
-  padding: 3px 9px;
-  border-radius: 999px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
-.db.online {
-  color: var(--ok);
+.tab-clock.focus {
+  color: #f6b7ac;
 }
 
-.db.offline {
-  color: var(--warn);
+.tab-clock.paused {
+  color: var(--muted);
 }
 
-.error {
-  background: #3a1d1c;
-  border: 1px solid var(--danger);
-  border-radius: 8px;
-  padding: 8px 12px;
-  margin-bottom: 10px;
+.tab-clock.break {
+  color: #9fd0a0;
+}
+
+.pin {
+  padding: 4px 7px;
+  opacity: 0.55;
+  filter: grayscale(1);
+}
+
+.pin.active {
+  opacity: 1;
+  filter: none;
+  border-color: var(--accent);
+}
+
+/* --------------------------------------------------------------------------
+   Сообщения, карточки, общие блоки
+   -------------------------------------------------------------------------- */
+
+.banner {
+  border-radius: 6px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
   cursor: pointer;
+}
+
+.banner.danger {
+  background: rgba(201, 60, 55, 0.16);
+  border: 1px solid var(--danger);
+  color: #f6c9c6;
+}
+
+.banner.info {
+  background: rgba(87, 171, 90, 0.12);
+  border: 1px solid var(--ok);
+  color: #c9e6c9;
+}
+
+/* Ошибка внутри формы настроек — строкой, без плашки. */
+.error.inline {
+  color: #f6c9c6;
+  font-size: 12.5px;
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
 }
 
 .card {
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 14px 16px;
-  margin-bottom: 12px;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
 }
 
 .card h3 {
-  margin: 0 0 10px;
-  font-size: 15px;
+  margin: 0 0 8px;
+  font-size: 14px;
 }
 
 .card h4 {
-  margin: 16px 0 8px;
+  margin: 12px 0 6px;
   font-size: 13px;
   color: var(--muted);
 }
@@ -170,9 +304,13 @@ button.danger {
   color: var(--muted);
 }
 
+.small {
+  font-size: 12px;
+}
+
 .row {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   align-items: center;
   flex-wrap: wrap;
   margin-top: 8px;
@@ -180,264 +318,117 @@ button.danger {
 
 .grow {
   flex: 1;
-  min-width: 160px;
+  min-width: 120px;
+}
+
+.spacer {
+  flex: 1;
 }
 
 .time {
-  width: 72px;
+  width: 70px;
 }
 
 .check {
   display: flex;
   align-items: center;
-  gap: 6px;
-  color: var(--muted);
+  gap: 8px;
+  margin-top: 8px;
 }
 
-/* --- фаза --- */
+.check input {
+  accent-color: var(--accent);
+}
 
-.phase {
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.setting {
   display: flex;
-  gap: 18px;
   align-items: center;
-}
-
-.phase .big {
-  font-size: 52px;
-  width: 90px;
-  text-align: center;
-}
-
-.phase-info h2 {
-  margin: 0;
-  font-size: 34px;
-  font-variant-numeric: tabular-nums;
-}
-
-.phase-info h2 .muted {
-  font-size: 18px;
-}
-
-.phase-info p {
-  margin: 2px 0 4px;
-}
-
-.break-proposal {
-  padding-top: 6px;
-}
-
-/* Кнопка-CTA покрупнее: отдых после помидорки / старт фокуса. */
-.btn-lg {
-  padding: 10px 18px;
-  font-size: 16px;
-}
-
-.rest-block {
-  margin: 10px 0 2px;
-}
-
-/* Плашка «продолжить» — рестарт последней помидорки из основного окна (v0.3.2). */
-.continue-row {
-  margin: 6px 0 0;
-}
-
-.continue-chip {
-  padding: 4px 12px;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
   font-size: 13px;
-  color: var(--text);
-  background: var(--card2);
-  border: 1px dashed var(--accent);
-  border-radius: 14px;
 }
 
-.continue-chip:hover {
-  background: var(--accent);
-  color: #fff;
-}
-
-.skip-row button {
-  padding: 3px 9px;
-  font-size: 12px;
+.setting > span {
   color: var(--muted);
+  flex: 0 0 auto;
 }
 
-.focus-start {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--border);
+.setting > input,
+.setting > select {
+  flex: 1;
+  width: 100%;
 }
 
-/* --- саммари дня --- */
-
-.summary {
-  display: flex;
-  gap: 20px;
-  flex-wrap: wrap;
-  padding: 10px 16px;
-  font-size: 14px;
-}
-
-.summary b {
-  font-variant-numeric: tabular-nums;
-}
-
-.closed-note {
-  color: var(--ok);
-}
-
-/* --- план дня --- */
-
-.plan-header {
+/* Числовые поля в сетке: подпись сверху, поле на всю ячейку. */
+.grid .setting {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   margin-top: 0;
 }
 
-.plan-header h3 {
-  margin: 0;
-}
-
-.plan-task {
+.chips {
   display: flex;
-  gap: 8px;
-  align-items: center;
-  background: var(--card2);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 7px 10px;
-}
-
-.plan-task.done {
-  opacity: 0.55;
-}
-
-.plan-task .s-title {
-  margin-bottom: 2px;
-}
-
-.plan-task > button {
-  padding: 4px 9px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.est {
-  display: flex;
-  align-items: center;
   gap: 4px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  flex-wrap: wrap;
 }
 
-.est button {
-  padding: 3px 8px;
+.chip {
+  border-radius: 999px;
+  padding: 2px 9px;
   font-size: 12px;
 }
 
-/* --- сессии --- */
-
-.sessions {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.session {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  background: var(--card2);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 7px 10px;
-}
-
-.session.st-running,
-.session.st-paused {
+.chip.active {
   border-color: var(--accent);
-}
-
-.session.st-void {
-  opacity: 0.5;
-}
-
-.s-time {
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-  width: 92px;
-  white-space: nowrap;
-}
-
-.s-main {
-  flex: 1;
-  min-width: 0;
-}
-
-.s-title {
-  font-size: 13px;
-  margin-bottom: 3px;
-}
-
-/* Заметка «что сделано» — раскрывается в диалог по клику. */
-.s-note {
-  display: block;
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: 1px solid transparent;
-  padding: 3px 8px;
-  font-size: 13px;
-  border-radius: 7px;
-}
-
-.s-note:hover {
-  background: var(--card2);
-  border-color: var(--border);
-}
-
-.s-note.empty {
-  color: var(--muted);
-  font-style: italic;
-}
-
-.note-dialog {
-  width: 480px;
-}
-
-.note-dialog textarea {
-  width: 100%;
-  background: var(--card2);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 8px 10px;
-  resize: vertical;
-  outline: none;
-}
-
-.note-dialog textarea:focus {
-  border-color: var(--accent);
-}
-
-.small {
-  font-size: 12px;
-}
-
-.s-cat {
-  width: 110px;
+  color: #fff;
+  background: rgba(229, 83, 61, 0.2);
 }
 
 .badge {
   display: inline-block;
-  font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 999px;
   border: 1px solid var(--border);
-  margin-left: 6px;
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 11px;
+  line-height: 16px;
   color: var(--muted);
+  background: var(--card2);
+  white-space: nowrap;
 }
 
-.badge.st-running,
-.badge.st-paused {
-  color: var(--accent);
-  border-color: var(--accent);
+button.badge.link {
+  color: #8ab4f8;
+  cursor: pointer;
+  padding: 0 7px;
+}
+
+.badge.dim {
+  border-color: transparent;
+  background: transparent;
+}
+
+.badge.warn {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.badge.st-running {
+  color: #8ab4f8;
+}
+
+.badge.st-paused,
+.badge.st-partial {
+  color: var(--warn);
+  border-color: var(--warn);
 }
 
 .badge.st-done {
@@ -445,62 +436,683 @@ button.danger {
   border-color: var(--ok);
 }
 
-.day-footer {
-  text-align: right;
+.badge.st-void {
+  border-color: transparent;
+  background: transparent;
 }
 
-/* --- парковка --- */
+/* --------------------------------------------------------------------------
+   «☀️ Сегодня»: чеклист
+   -------------------------------------------------------------------------- */
 
-.thoughts {
+.today-bar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.thought {
-  display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 10px;
-  background: var(--card2);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 7px 10px;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 
-.thought.resolved {
-  opacity: 0.55;
+.counter {
+  font-size: 15px;
 }
 
-.t-actions {
-  display: flex;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.t-actions button {
-  padding: 3px 9px;
+.status {
   font-size: 12px;
+  color: var(--muted);
 }
 
-/* --- настройки --- */
+.status::before {
+  content: "●";
+  margin-right: 4px;
+  font-size: 9px;
+  vertical-align: 1px;
+}
 
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px;
+.status.online::before {
+  color: var(--ok);
+}
+
+.status.cached::before,
+.status.not_configured::before {
+  color: var(--warn);
+}
+
+.sec {
   margin-bottom: 10px;
 }
 
-.setting {
+.sec-h {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.sec-count {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.task {
+  border-radius: 7px;
+  padding: 4px 4px 4px 6px;
+}
+
+.task:hover {
+  background: var(--card);
+}
+
+.task-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.task-line input[type="checkbox"] {
+  margin: 3px 0 0;
+  accent-color: var(--ok);
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+}
+
+.task-title {
+  flex: 1;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  padding: 1px 2px;
+  line-height: 1.35;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.task-title:hover:not(:disabled) {
+  background: var(--card2);
+}
+
+.task.done {
+  opacity: 0.75;
+}
+
+.task.done .task-title {
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-color: rgba(154, 160, 168, 0.6);
+}
+
+.task-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 0 1px 23px;
+}
+
+.result {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 1px 0 1px 23px;
+  font-size: 12.5px;
+  color: #c5cad2;
+}
+
+.result-mark {
+  flex: 0 0 auto;
+  opacity: 0.8;
+}
+
+.result-text {
+  flex: 1;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  padding: 1px 2px;
+  color: inherit;
+  user-select: text;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.result-text:hover:not(:disabled) {
+  background: var(--card2);
+}
+
+.note-chip {
+  margin: 4px 0 0 23px;
+  font-size: 12px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  border-color: var(--accent);
+  color: #f6b7ac;
+}
+
+.result-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 2px 23px;
+}
+
+.result-field input {
+  flex: 1;
+}
+
+.task-full {
+  margin: 4px 0 2px 23px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--border);
+  user-select: text;
+}
+
+.task-full p {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  color: #c5cad2;
+  overflow-wrap: anywhere;
+}
+
+.task-full .small-btn {
+  user-select: none;
+}
+
+/* Форма добавления задачи */
+
+.form {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
+}
+
+.form .row {
+  margin-top: 0;
+}
+
+.form > p {
+  margin: 0;
+}
+
+/* Выбранная связь — компактная таблетка, не полоса на всю ширину. */
+.form > .chip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* «Срок» и «секция» — строки одной ширины: подпись слева, поле на остальное. */
+.form .row .setting {
+  flex: 1 1 100%;
+}
+
+.form input,
+.form select {
+  width: 100%;
+}
+
+.search {
+  position: relative;
+}
+
+.hits {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 2px);
+  z-index: 5;
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 220px;
+  overflow: auto;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4);
+}
+
+.hit {
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.hit:hover:not(:disabled) {
+  background: #2a2f38;
+}
+
+.preview {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.warn {
+  color: var(--warn);
+  margin: 0;
+}
+
+.x {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 0 0 0 4px;
+  cursor: pointer;
+}
+
+/* --------------------------------------------------------------------------
+   Таймер
+   -------------------------------------------------------------------------- */
+
+/* Кольцо с отсчётом — главный элемент вкладки; под ним одно основное действие. */
+.timer-card {
+  padding: 16px 14px 14px;
+  text-align: center;
+}
+
+.ring {
+  position: relative;
+  width: 168px;
+  height: 168px;
+  margin: 0 auto;
+}
+
+.ring svg {
+  display: block;
+  transform: rotate(-90deg);
+}
+
+.ring-track,
+.ring-fill {
+  fill: none;
+  stroke-width: 8;
+}
+
+.ring-track {
+  stroke: var(--card2);
+}
+
+.ring-fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 1s linear;
+}
+
+.ring.break .ring-fill {
+  stroke: var(--ok);
+}
+
+.ring.paused .ring-fill {
+  opacity: 0.4;
+}
+
+.ring-time {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 42px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ring.paused .ring-time {
+  color: var(--muted);
+}
+
+.timer-cap {
+  margin-top: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.timer-sub {
+  margin-top: 4px;
+  min-height: 18px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Серия до длинного перерыва */
+.dots-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.dots {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  vertical-align: middle;
+}
+
+.dot-i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border);
+}
+
+.dot-i.on {
+  background: var(--accent);
+}
+
+.dot-i.now {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.btn-hero {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 11px 12px;
+  font-size: 15px;
+  font-weight: 600;
+  border-radius: 10px;
+}
+
+.btn-hero.continue {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Перерыв — зелёный: цвет говорит, чем занято время. */
+button.primary.ok {
+  background: var(--ok);
+  border-color: var(--ok);
+}
+
+button.primary.ok:hover:not(:disabled) {
+  background: #6bb96e;
+}
+
+.btn-pair {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.btn-pair button {
+  flex: 1;
+  padding: 10px 12px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 10px;
+}
+
+.or {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.or::before,
+.or::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+
+/* Второстепенные действия — ссылками: не конкурируют с основной кнопкой. */
+button.link-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+button.link-btn:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+button.link-btn.danger:hover:not(:disabled) {
+  color: #f2b8b5;
+}
+
+.start-form {
+  margin-top: 10px;
+  text-align: left;
+}
+
+.start-form input {
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 14px;
+}
+
+.start-form .cat-row {
+  margin-top: 8px;
+}
+
+/* Ряд с подписью слева («категория», «почему пауза») и чипами справа. */
+.cat-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  text-align: left;
+}
+
+.cat-row > span {
+  flex: 0 0 auto;
+}
+
+.ask {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  font-size: 13px;
+  text-align: left;
+}
+
+.ask .row {
+  margin-top: 6px;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.day-footer {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 2px;
+  margin-top: 10px;
   font-size: 13px;
   color: var(--muted);
 }
 
-/* --- диалог разрыва --- */
+.closed-note {
+  padding: 5px 8px;
+  color: var(--ok);
+}
+
+/* Дневник «За сегодня» */
+.daylog-h {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+
+.log-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr);
+  gap: 0 8px;
+  align-items: start;
+  padding: 6px 4px;
+  border-top: 1px solid var(--border);
+}
+
+.log-row:first-child {
+  border-top: 0;
+}
+
+.log-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  padding-top: 2px;
+}
+
+.log-main {
+  min-width: 0;
+}
+
+.log-title {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.log-title .badge {
+  margin-left: 5px;
+}
+
+.log-meta {
+  display: flex;
+  align-items: center;
+  gap: 3px 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.log-row.st-running,
+.log-row.st-paused {
+  background: rgba(229, 83, 61, 0.08);
+  border-radius: 6px;
+}
+
+.log-row.st-void {
+  opacity: 0.5;
+}
+
+.log-row.st-void .log-title {
+  text-decoration: line-through;
+}
+
+/* Перерывы и разрывы — фон ленты, не помидорки. */
+.log-row.rest .log-title {
+  color: var(--muted);
+}
+
+button.note-btn {
+  background: transparent;
+  border: 1px dashed transparent;
+  padding: 1px 8px;
+  font-size: 12px;
+  color: var(--text);
+  text-align: left;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+button.note-btn:hover:not(:disabled) {
+  background: var(--card2);
+}
+
+button.note-btn.has {
+  border-color: var(--border);
+  border-radius: 6px;
+}
+
+button.note-btn.empty {
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* Категория помидорки — маленькая «таблетка» с тем же списком, что и в селекте. */
+select.cat-pill {
+  margin-left: auto;
+  width: auto;
+  font-size: 11.5px;
+  padding: 1px 20px 1px 9px;
+  border-color: transparent;
+  color: var(--muted);
+  background-color: var(--card2);
+  border-radius: 999px;
+  background-position: right 7px center;
+}
+
+/* --------------------------------------------------------------------------
+   Парковка
+   -------------------------------------------------------------------------- */
+
+.thoughts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.thought {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.thought:last-child {
+  border-bottom: 0;
+}
+
+.thought.resolved {
+  opacity: 0.6;
+}
+
+.t-text {
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.t-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.t-actions button {
+  font-size: 12px;
+  padding: 2px 8px;
+}
+
+/* --------------------------------------------------------------------------
+   Диалоги
+   -------------------------------------------------------------------------- */
 
 .overlay {
   position: fixed;
@@ -508,40 +1120,81 @@ button.danger {
   background: rgba(0, 0, 0, 0.55);
   display: grid;
   place-items: center;
-  z-index: 10;
+  padding: 16px;
+  z-index: 20;
 }
 
 .dialog {
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 18px 20px;
-  width: 380px;
+  border-radius: 10px;
+  padding: 14px;
+  width: 100%;
+  max-width: 360px;
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
 }
 
 .dialog h3 {
   margin: 0 0 6px;
+  font-size: 15px;
 }
 
 .dialog p {
-  margin: 0 0 10px;
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.dialog input {
+  width: 100%;
+}
+
+/* Вертикальная форма в диалоге: подпись над полем. */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.field > span {
+  font-size: 12px;
   color: var(--muted);
 }
 
-.chips {
+/* Варианты с переключателем — построчно, весь ряд кликабелен. */
+.opts {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
+.opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.opt input {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  accent-color: var(--accent);
+}
+
+.note-dialog textarea {
   margin-bottom: 8px;
 }
 
-.chip {
-  border-radius: 999px;
-  padding: 4px 12px;
-}
-
-.chip.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+/* Диалог разрыва: под чипами причины — поле «другое», не вплотную. */
+.dialog > .chips + input {
+  margin-top: 6px;
 }

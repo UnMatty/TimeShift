@@ -1,32 +1,42 @@
-//! TimeShift — точка сборки (WP-3): плагины, трей, тик-цикл, репликатор БД,
-//! глобальный хоткей парковки. Поведение «резидент»: закрытие окна прячет его,
-//! выход — из меню трея.
+//! TimeShift — точка сборки: плагины, трей, хоткеи, тик-цикл. Поведение
+//! «резидент»: закрытие окна прячет его, выход — из меню трея.
 
 pub mod commands;
 pub mod config;
-pub mod db;
 pub mod timer;
 pub mod vault;
 pub mod wal;
 
+use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Local;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_autostart::MacosLauncher;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 use commands::AppState;
-use config::Config;
+use config::{Config, HotkeysConfig};
 use timer::Timer;
-use uuid::Uuid;
-use vault::client::VaultError;
 use wal::Wal;
-use wal::event::{BreakAction, PauseReason, PlanTaskSynced};
+use wal::event::{BreakAction, PauseReason};
 
-const PARK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+/// Хендлы пунктов меню трея — `commands::update_tray` включает их по фазе таймера.
+pub struct TrayItems {
+    pub start: MenuItem<Wry>,
+    pub pause: MenuItem<Wry>,
+    pub resume: MenuItem<Wry>,
+    pub complete: MenuItem<Wry>,
+    pub void_item: MenuItem<Wry>,
+    pub start_break: MenuItem<Wry>,
+    pub bank_break: MenuItem<Wry>,
+    pub end_break: MenuItem<Wry>,
+    pub skip: Submenu<Wry>,
+    pub close_day: MenuItem<Wry>,
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -37,13 +47,13 @@ pub fn run() {
     let mut wal = Wal::open_default().expect("каталог журнала ~/.timeshift/wal");
     // Реилей прокатывает дни журнала (v0.3.1): без этого дневные данные
     // последнего дня журнала при перезапуске складывались в «сегодняшнее»
-    // состояние — «Сессии дня» показывали прошлую неделю.
+    // состояние — сессии показывали прошлый день.
     timer.begin_replay();
     match wal::read_all(wal.dir()) {
         Ok(playback) => {
             if playback.skipped_lines > 0 || playback.skipped_files > 0 {
                 eprintln!(
-                    "timeshift: в журнале пропущено строк: {}, посторонних файлов: {}",
+                    "timeshift: в журнале пропущено строк: {} (оборванные записи или типы событий прежних версий), посторонних файлов: {}",
                     playback.skipped_lines, playback.skipped_files
                 );
             }
@@ -71,9 +81,15 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        open_parking(app);
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let (today, park) = configured_hotkeys(app);
+                    if Some(shortcut) == today.as_ref() {
+                        show_tab(app, "today");
+                    } else if Some(shortcut) == park.as_ref() {
+                        show_tab(app, "parking");
                     }
                 })
                 .build(),
@@ -82,10 +98,14 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(window_state_flags())
+                .build(),
+        )
         .manage(AppState::new(timer, wal, config))
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
-            commands::db_status,
             commands::start_focus,
             commands::pause_focus,
             commands::resume_focus,
@@ -101,76 +121,58 @@ pub fn run() {
             commands::set_category,
             commands::add_manual_session,
             commands::close_day,
-            commands::build_plan_from_today,
-            commands::add_plan_task,
-            commands::remove_plan_task,
-            commands::edit_plan_task,
-            commands::set_plan_task_done,
-            commands::add_meeting,
-            commands::set_meeting_happened,
+            commands::today_load,
+            commands::today_toggle,
+            commands::today_add_result,
+            commands::today_edit_result,
+            commands::today_add_task,
+            commands::vault_search,
             commands::get_settings,
             commands::save_settings,
+            commands::set_always_on_top,
         ])
         .on_window_event(|window, event| {
             // Крестик прячет окно — приложение продолжает жить в меню-баре.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                // Позицию и размер — сразу на диск: плагин сам пишет файл только
+                // при выходе приложения, а панель обычно именно прячут крестиком.
+                let _ = window.app_handle().save_window_state(window_state_flags());
                 window.hide().ok();
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             build_tray(app.handle())?;
 
-            // Глобальный хоткей парковки (FR-10).
-            app.global_shortcut()
-                .register(PARK_SHORTCUT)
-                .map_err(|e| format!("не удалось зарегистрировать хоткей {PARK_SHORTCUT}: {e}"))?;
+            // Хоткеи и «поверх остальных» — из конфига; ошибка регистрации
+            // (комбинация занята) видна на экране настроек, приложение работает.
+            let state = app.state::<AppState>();
+            let (hotkeys, always_on_top, autostart) = {
+                let cfg = state.config.lock().expect("конфиг");
+                (
+                    cfg.hotkeys.clone(),
+                    cfg.app.always_on_top,
+                    cfg.app.autostart,
+                )
+            };
+            let error = register_hotkeys(app.handle(), &hotkeys);
+            if let Some(e) = &error {
+                eprintln!("timeshift: хоткей не зарегистрирован: {e}");
+            }
+            *state.hotkey_error.lock().expect("ошибка хоткея") = error;
+            if !always_on_top && let Some(window) = app.get_webview_window("main") {
+                window.set_always_on_top(false).ok();
+            }
 
             // Тик: автозавершение этапов, полночь, трей, события в UI.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { tick_loop(handle).await });
 
-            // Репликатор WAL → хранилище (v0.3: бэкенд подключаемый — none/sqlite/postgres).
-            let (backend, url, wal_dir, online) = {
-                let state = app.state::<AppState>();
-                let cfg = state.config.lock().expect("конфиг");
-                let (backend, url) = cfg.db.effective();
-                let wal_dir = state.wal.lock().expect("журнал").dir().to_path_buf();
-                (backend, url, wal_dir, state.db_online_flag())
-            };
-            match backend {
-                config::DbBackend::None => {
-                    // Реплики нет: всё хранится локально в WAL — это норма, не офлайн.
-                    online.store(true, std::sync::atomic::Ordering::Relaxed);
-                    println!(
-                        "timeshift: репликация выключена (backend = none); хранение — WAL-файлы"
-                    );
-                }
-                other => {
-                    if let Some(url) = url {
-                        tauri::async_runtime::spawn(async move {
-                            db::replicator_loop(other, url, wal_dir, online).await;
-                        });
-                    }
-                }
-            }
-
-            // Vault-синк (v0.2): чекбоксы «☀️ Сегодня» + фокус-лог при закрытии дня.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { vault_loop(handle).await });
-
             // Восстановить автозапуск из конфига.
-            if app
-                .state::<AppState>()
-                .config
-                .lock()
-                .expect("конфиг")
-                .app
-                .autostart
-            {
+            if autostart {
                 use tauri_plugin_autostart::ManagerExt as _;
                 app.autolaunch().enable().ok();
             }
@@ -181,36 +183,73 @@ pub fn run() {
         .expect("ошибка запуска TimeShift");
 }
 
+/// Что помним об окне между запусками: позицию, размер, разворот и рамку.
+/// Видимость не восстанавливаем: панель либо открыта, либо спрятана в трей.
+fn window_state_flags() -> StateFlags {
+    StateFlags::POSITION | StateFlags::SIZE | StateFlags::MAXIMIZED | StateFlags::DECORATIONS
+}
+
+/// Оба хоткея из конфига в разобранном виде; нераспознанная комбинация — None
+/// (ошибка регистрации уже показана в настройках, здесь просто не срабатывает).
+fn configured_hotkeys(app: &AppHandle) -> (Option<Shortcut>, Option<Shortcut>) {
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().expect("конфиг");
+    (
+        Shortcut::from_str(&cfg.hotkeys.today).ok(),
+        Shortcut::from_str(&cfg.hotkeys.park).ok(),
+    )
+}
+
+/// Регистрирует оба хоткея из конфига (прежние снимаются). Возвращает текст
+/// первой ошибки — комбинация занята другим приложением или не распознана.
+pub fn register_hotkeys(app: &AppHandle, cfg: &HotkeysConfig) -> Option<String> {
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+    let mut first_error = None;
+    for spec in [&cfg.today, &cfg.park] {
+        let outcome = Shortcut::from_str(spec)
+            .map_err(|e| e.to_string())
+            .and_then(|sc| manager.register(sc).map_err(|e| e.to_string()));
+        if let Err(e) = outcome {
+            first_error.get_or_insert_with(|| format!("«{spec}» — {e}"));
+        }
+    }
+    first_error
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let item = |id: &str, text: &str| -> tauri::Result<MenuItem<tauri::Wry>> {
         MenuItem::with_id(app, id, text, true, None::<&str>)
     };
 
-    let start = item("start_focus", "🍅 Старт фокуса")?;
+    let open_today = item("open_today", "☀️ Сегодня")?;
+    let start = item("start_focus", "🍅 Начать помидорку")?;
     let pause = item("pause", "⏸ Пауза")?;
     let resume = item("resume", "▶️ Продолжить")?;
     let complete = item("complete", "✅ Завершить помидорку")?;
-    let void_item = item("void", "🚫 Аннулировать помидорку")?;
+    let void_item = item("void", "✕ Отменить помидорку")?;
     let start_break = item("start_break", "☕ Старт перерыва")?;
-    let bank_break = item("bank_break", "🛌 Отдохнуть весь банк")?;
+    let bank_break = item("bank_break", "🛌 Перерыв на весь банк")?;
     let end_break = item("end_break", "⏹ Закончить перерыв")?;
-    let skip_short = item("skip_short", "скипнуть в банк (короткий)")?;
-    let skip_long = item("skip_long", "скипнуть в банк (длинный)")?;
+    // Три варианта скипа — под одним подменю, чтобы не загромождать меню.
+    let skip_short = item("skip_short", "в банк (короткий)")?;
+    let skip_long = item("skip_long", "в банк (длинный)")?;
     let skip_plain = item("skip_plain", "просто пропустить")?;
     let skip = Submenu::with_items(
         app,
-        "⏭ Пропустить перерыв",
+        "⏭ Не отдыхать",
         true,
         &[&skip_short, &skip_long, &skip_plain],
     )?;
     let park = item("park", "💭 Мысль на парковку")?;
-    let close_day = item("close_day", "🌙 Завершить день")?;
-    let open = item("open", "Открыть TimeShift")?;
+    let close_day = item("close_day", "🌙 Закончить день")?;
     let quit = item("quit", "Выход")?;
 
     let menu = Menu::with_items(
         app,
         &[
+            &open_today,
+            &PredefinedMenuItem::separator(app)?,
             &start,
             &pause,
             &resume,
@@ -225,7 +264,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &park,
             &close_day,
             &PredefinedMenuItem::separator(app)?,
-            &open,
             &quit,
         ],
     )?;
@@ -237,19 +275,43 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 .clone(),
         )
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        // Левый клик открывает панель, меню — по правому.
+        .show_menu_on_left_click(false)
         .title("◦")
         .on_menu_event(|app, event| on_tray_event(app, event.id().as_ref()))
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_tab(tray.app_handle(), "today");
+            }
+        })
         .build(app)?;
     let _ = app.state::<AppState>().tray.set(tray);
+    let _ = app.state::<AppState>().tray_items.set(TrayItems {
+        start,
+        pause,
+        resume,
+        complete,
+        void_item,
+        start_break,
+        bank_break,
+        end_break,
+        skip,
+        close_day,
+    });
     Ok(())
 }
 
 /// Обработка пунктов меню трея — те же операции, что и команды окна.
 fn on_tray_event(app: &AppHandle, id: &str) {
     match id {
+        "open_today" => show_tab(app, "today"),
         "start_focus" => {
-            commands::start_focus(app.clone(), None, false, None, false, None, None).ok();
+            commands::start_focus(app.clone(), None, None, false, None, None).ok();
         }
         "pause" => {
             commands::pause_focus(app.clone()).ok();
@@ -282,11 +344,10 @@ fn on_tray_event(app: &AppHandle, id: &str) {
         "skip_plain" => {
             commands::skip_break(app.clone(), BreakAction::SkipPlain).ok();
         }
-        "park" => open_parking(app),
+        "park" => show_tab(app, "parking"),
         "close_day" => {
             commands::close_day(app.clone()).ok();
         }
-        "open" => show_main(app),
         "quit" => {
             app.exit(0);
         }
@@ -294,151 +355,10 @@ fn on_tray_event(app: &AppHandle, id: &str) {
     }
 }
 
-/// Показать основное окно и сфокусировать ввод парковки (FR-10).
-fn open_parking(app: &AppHandle) {
+/// Показать панель на нужной вкладке (`today` | `parking`) — событие ловит UI.
+fn show_tab(app: &AppHandle, tab: &str) {
     show_main(app);
-    app.emit("park-hotkey", ()).ok();
-}
-
-/// Vault-синк (v0.2, ARCH §3.4): производный outbox. Obsidian закрыт — молча
-/// ждём следующего тика (FR-20), всё остальное работает.
-/// 1. Чекбоксы: задачи плана, у которых `done != today_note_done` → точечная
-///    замена строки «☀️ Сегодня» (свежее чтение → замена → PUT; строка не
-///    нашлась — конфликт, отказ от записи, аудит в WAL).
-/// 2. Фокус-лог: день закрыт, заметки ещё нет → генерируем и пишем (FR-21).
-async fn vault_loop(app: AppHandle) {
-    let mut note_written_for: Option<chrono::NaiveDate> = None;
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        let now = chrono::Local::now();
-
-        // --- 1. Чекбоксы «☀️ Сегодня» -------------------------------------
-        let pending: Vec<(Uuid, bool, String)> = {
-            let state = app.state::<AppState>();
-            let timer = state.timer.lock().expect("таймер");
-            match &timer.plan {
-                Some(plan) if plan.day == timer.current_date => plan
-                    .tasks
-                    .iter()
-                    .filter(|t| t.done != t.today_note_done)
-                    .filter_map(|t| t.today_note_line.clone().map(|line| (t.id, t.done, line)))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        if !pending.is_empty()
-            && let Ok(client) = commands::vault_client(&app)
-            && let Ok(text) = client.read_note(vault::TODAY_NOTE_PATH).await
-        {
-            let mut updated = text.clone();
-            let mut results: Vec<(Uuid, bool, Option<String>)> = Vec::new();
-            let mut to_write = false;
-            for (task_id, done, line) in pending {
-                let target = line.trim_end();
-                let replacement = toggle_checkbox(target, done);
-                if replacement == target || !updated.contains(target) {
-                    results.push((
-                        task_id,
-                        done,
-                        Some("строка не найдена — «☀️ Сегодня» пересобран агентом".into()),
-                    ));
-                    continue;
-                }
-                updated = updated.replacen(target, &replacement, 1);
-                to_write = true;
-                results.push((task_id, done, None));
-            }
-            let write_ok = !to_write;
-            let write_ok = if to_write {
-                client
-                    .write_note(vault::TODAY_NOTE_PATH, &updated)
-                    .await
-                    .is_ok()
-            } else {
-                write_ok
-            };
-            for (task_id, done, conflict) in results {
-                let event = match conflict {
-                    // Конфликт: состояние не трогаем, в WAL уходит аудит.
-                    Some(detail) => PlanTaskSynced {
-                        task_id,
-                        today_note_done: done,
-                        conflict: Some(detail),
-                    },
-                    // Успешная замена фиксируется только если PUT прошёл;
-                    // иначе — тишина, синк повторится в следующем тике.
-                    None if write_ok => PlanTaskSynced {
-                        task_id,
-                        today_note_done: done,
-                        conflict: None,
-                    },
-                    None => continue,
-                };
-                append_and_fold(&app, vec![event.into()]);
-            }
-        }
-
-        // --- 2. Фокус-лог при закрытии дня (FR-21) --------------------------
-        let (closed, day) = {
-            let state = app.state::<AppState>();
-            let timer = state.timer.lock().expect("таймер");
-            (timer.day_closed, timer.current_date)
-        };
-        if closed
-            && note_written_for != Some(day)
-            && let Ok(client) = commands::vault_client(&app)
-        {
-            let path = vault::daily_note::daily_note_path(day);
-            match client.read_note(&path).await {
-                Ok(_) => note_written_for = Some(day), // уже записан ранее (перезапуск)
-                Err(VaultError::NotFound(_)) => {
-                    let content = {
-                        let state = app.state::<AppState>();
-                        let timer = state.timer.lock().expect("таймер");
-                        vault::daily_note::generate(&timer.snapshot(now))
-                    };
-                    if client.write_note(&path, &content).await.is_ok() {
-                        note_written_for = Some(day);
-                        commands::notify(
-                            &app,
-                            "🗒 Фокус-лог записан",
-                            &format!("{path} — в хранилище, рядом с «☀️ Сегодня»"),
-                        );
-                    }
-                    // недоступно — повторим в следующем тике
-                }
-                Err(_) => { /* недоступно — повторим в следующем тике */
-                }
-            }
-        }
-    }
-}
-
-/// `- [ ]` ↔ `- [x]` в конкретной строке (обратный синхрон тоже поддержан).
-fn toggle_checkbox(line: &str, done: bool) -> String {
-    if done {
-        line.replacen("- [ ]", "- [x]", 1)
-    } else {
-        line.replacen("- [x]", "- [ ]", 1)
-    }
-}
-
-/// События → WAL → fold (без снимка в UI — фоновая операция).
-fn append_and_fold(app: &AppHandle, events: Vec<wal::event::Event>) {
-    let state = app.state::<AppState>();
-    let mut records = Vec::with_capacity(events.len());
-    {
-        let mut wal = state.wal.lock().expect("журнал");
-        for event in events {
-            if let Ok(record) = wal.append(event) {
-                records.push(record);
-            }
-        }
-    }
-    let mut timer = state.timer.lock().expect("таймер");
-    for record in &records {
-        timer.fold(record);
-    }
+    app.emit("show-tab", tab).ok();
 }
 
 fn show_main(app: &AppHandle) {

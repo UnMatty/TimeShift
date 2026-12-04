@@ -50,7 +50,7 @@ fn full_day_cycle() {
     let base = ts_at(2026, 10, 27, 9, 0);
 
     let events = t
-        .op_start_focus(base, Some("отчёты".into()), false, None, false, None, None)
+        .op_start_focus(base, Some("отчёты".into()), None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     assert!(matches!(t.phase, Phase::Focus(_)));
@@ -92,9 +92,7 @@ fn full_day_cycle() {
     // Вторая помидорка, после неё скип короткого в длинный: банк = 5.
     t.op_end_break(done_at).expect("закончить перерыв");
     let f2 = done_at + chrono::Duration::minutes(1);
-    let events = t
-        .op_start_focus(f2, None, false, None, false, None, None)
-        .unwrap();
+    let events = t.op_start_focus(f2, None, None, None, false, None).unwrap();
     apply(&mut t, f2, events);
     let done2 = f2 + chrono::Duration::minutes(25);
     let events = t.tick(done2);
@@ -107,11 +105,11 @@ fn full_day_cycle() {
     // Разрыв > порога при старте третьей: сначала вопрос, потом лог.
     let later = done2 + chrono::Duration::minutes(30);
     assert!(matches!(
-        t.op_start_focus(later, None, false, None, false, None, None),
+        t.op_start_focus(later, None, None, None, false, None),
         Err(OpError::NeedGap { minutes: 30 })
     ));
     let events = t
-        .op_start_focus(later, None, false, Some("обед".into()), false, None, None)
+        .op_start_focus(later, None, None, Some("обед".into()), false, None)
         .unwrap();
     apply(&mut t, later, events);
     assert_eq!(t.gaps.len(), 1);
@@ -127,8 +125,7 @@ fn base_session() -> Event {
         planned_min: 25,
         source: SessionSource::Timer,
         label: None,
-        confidential: false,
-        plan_task_id: None,
+        today_line: None,
     }
     .into()
 }
@@ -211,7 +208,7 @@ fn skip_bank_accumulates_burns_on_day_close() {
     let mut now = base;
     for i in 0..4 {
         let events = t
-            .op_start_focus(now, None, false, None, false, None, None)
+            .op_start_focus(now, None, None, None, false, None)
             .unwrap();
         apply(&mut t, now, events);
         now += chrono::Duration::minutes(25);
@@ -238,7 +235,7 @@ fn skip_bank_accumulates_burns_on_day_close() {
     // берём — банк остаётся 15.
     now += chrono::Duration::minutes(5);
     let events = t
-        .op_start_focus(now, None, false, None, false, None, None)
+        .op_start_focus(now, None, None, None, false, None)
         .unwrap();
     apply(&mut t, now, events);
     now += chrono::Duration::minutes(25);
@@ -266,7 +263,7 @@ fn plain_skip_and_burn() {
     let base = ts_at(2026, 10, 27, 9, 0);
     let mut t = timer();
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -278,7 +275,7 @@ fn plain_skip_and_burn() {
 
     // Скопим банк и закроем день.
     let events = t
-        .op_start_focus(done, None, false, None, false, None, None)
+        .op_start_focus(done, None, None, None, false, None)
         .unwrap();
     apply(&mut t, done, events);
     let done2 = done + chrono::Duration::minutes(25);
@@ -303,15 +300,7 @@ fn void_manual_note_category() {
     let mut t = timer();
 
     let events = t
-        .op_start_focus(
-            base,
-            Some("мусорная".into()),
-            false,
-            None,
-            false,
-            None,
-            None,
-        )
+        .op_start_focus(base, Some("мусорная".into()), None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let voided = base + chrono::Duration::minutes(5);
@@ -361,7 +350,7 @@ fn day_rollover_burns_bank() {
     // поэтому фиксируем дату начала вручную.
     t.current_date = base.date_naive();
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(9); // 23:59, отработано только 9 мин
@@ -400,7 +389,7 @@ fn day_rollover_clears_daily_data() {
     let mut t = timer();
     t.current_date = base.date_naive();
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -449,7 +438,7 @@ fn replay_across_days_keeps_only_last_day() {
     // День 1: помидорка + скип в банк.
     let day1 = ts_at(2026, 10, 27, 11, 0);
     let events = t
-        .op_start_focus(day1, None, false, None, false, None, None)
+        .op_start_focus(day1, None, None, None, false, None)
         .unwrap();
     apply_replay(&mut t, day1, events);
     let done1 = day1 + chrono::Duration::minutes(25);
@@ -466,18 +455,24 @@ fn replay_across_days_keeps_only_last_day() {
     let day2 = ts_at(2026, 10, 28, 12, 0);
     apply_replay(&mut t, day2, vec![base_session()]);
     assert_eq!(t.current_date, day2.date_naive());
-    assert_eq!(t.sessions.len(), 1, "первая сессия дня не стирается ролловером");
+    assert_eq!(
+        t.sessions.len(),
+        1,
+        "первая сессия дня не стирается ролловером"
+    );
     assert_eq!(t.bank_min(), 5, "банк ждёт закрытия дня, не пропадает");
     assert!(t.last_stage_end.is_none(), "день 2 открыт чистым");
     let done2 = day2 + chrono::Duration::minutes(25);
     apply_replay(
         &mut t,
         done2,
-        vec![SessionCompleted {
-            session_id: SID,
-            actual_min: 25,
-        }
-        .into()],
+        vec![
+            SessionCompleted {
+                session_id: SID,
+                actual_min: 25,
+            }
+            .into(),
+        ],
     );
     assert_eq!(t.sessions[0].status, SessionStatus::Completed);
 
@@ -491,7 +486,7 @@ fn replay_across_days_keeps_only_last_day() {
     assert!(!t.day_closed, "новый день можно закрыть кнопкой");
     assert_eq!(t.current_date, day3.date_naive());
     assert!(
-        t.op_start_focus(day3, None, false, None, false, None, None)
+        t.op_start_focus(day3, None, None, None, false, None)
             .is_ok(),
         "новый день не спрашивает о разрыве от этапа дня 2"
     );
@@ -505,7 +500,7 @@ fn same_day_restart_preserves_day() {
     t.begin_replay();
     let base = Local::now();
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply_replay(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -536,7 +531,7 @@ fn bank_break_spends_whole_bank() {
 
     // Помидорка + скип короткого в банк = 5.
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -548,9 +543,7 @@ fn bank_break_spends_whole_bank() {
 
     // Ещё помидорка + скип: банк 10; берём весь.
     let f2 = done + chrono::Duration::minutes(5);
-    let events = t
-        .op_start_focus(f2, None, false, None, false, None, None)
-        .unwrap();
+    let events = t.op_start_focus(f2, None, None, None, false, None).unwrap();
     apply(&mut t, f2, events);
     let done2 = f2 + chrono::Duration::minutes(25);
     let events = t.tick(done2);
@@ -580,7 +573,7 @@ fn gap_as_rest_spends_bank_and_logs_remainder() {
     let base = ts_at(2026, 10, 28, 9, 0);
     let mut t = timer();
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -593,7 +586,7 @@ fn gap_as_rest_spends_bank_and_logs_remainder() {
     // Разрыв 30 мин при банке 5: 5 мин — отдых, 25 — обычный разрыв.
     let later = done + chrono::Duration::minutes(30);
     let events = t
-        .op_start_focus(later, None, false, Some("обед".into()), true, None, None)
+        .op_start_focus(later, None, None, Some("обед".into()), true, None)
         .unwrap();
     assert_eq!(events.len(), 3, "отдых + разрыв + старт фокуса");
     let Event::BreakEvent(b) = &events[0] else {
@@ -632,7 +625,7 @@ fn day_close_is_once_per_day() {
     // Таймер создаётся с реальной сегодняшней датой — фиксируем дату начала.
     t.current_date = base.date_naive();
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -654,7 +647,7 @@ fn day_close_is_once_per_day() {
     // Помидорка нового дня: через ночь — большой разрыв, логируем причиной.
     let next = ts_at(2026, 10, 29, 9, 0);
     let events = t
-        .op_start_focus(next, None, false, Some("ночь".into()), false, None, None)
+        .op_start_focus(next, None, None, Some("ночь".into()), false, None)
         .unwrap();
     apply(&mut t, next, events);
     let s = t.snapshot(next);
@@ -682,48 +675,6 @@ fn day_close_is_once_per_day() {
     assert!(!t.day_closed, "fold сбрасывает закрытие при смене суток");
 }
 
-/// План без Obsidian (v0.3 «Модули»): первая ручная задача/встреча
-/// сама создаёт пустой план — бутстрап-событием PlanBuilt.
-#[test]
-fn plan_bootstrap_without_vault() {
-    use crate::wal::event::PlanSection;
-    let base = ts_at(2026, 11, 2, 9, 0);
-    let mut t = timer();
-    t.current_date = base.date_naive();
-
-    // Задача без плана: два события — бутстрап PlanBuilt + сама задача.
-    let events = t
-        .op_add_plan_task(PlanSection::Work, "своя задача".into(), Some(1))
-        .unwrap();
-    assert_eq!(events.len(), 2, "PlanBuilt-бутстрап + PlanTaskAdded");
-    assert!(
-        matches!(&events[0], Event::PlanBuilt(b) if b.tasks.is_empty() && b.today_note_snapshot.is_none()),
-        "бутстрап — пустой план без снапшота «Сегодня»"
-    );
-    apply(&mut t, base, events);
-    let plan = t.plan.as_ref().expect("план создан вручную");
-    assert_eq!(plan.tasks.len(), 1);
-    assert_eq!(plan.tasks[0].title, "своя задача");
-
-    // Встреча на существующий план — одно событие, бутстрапа нет.
-    let events = t.op_add_meeting("Дейли".into(), None, Some(15)).unwrap();
-    assert_eq!(events.len(), 1, "план уже есть");
-    apply(&mut t, base, events);
-    let plan = t.plan.as_ref().expect("план");
-    assert_eq!(plan.meetings.len(), 1);
-    assert_eq!(plan.tasks.len(), 1, "встреча не трогает задачи");
-
-    // С чистого листа встреча тоже создаёт план.
-    let mut t2 = timer();
-    t2.current_date = base.date_naive();
-    let events = t2.op_add_meeting("Ретро".into(), None, None).unwrap();
-    assert_eq!(events.len(), 2);
-    apply(&mut t2, base, events);
-    let plan = t2.plan.as_ref().expect("план из встречи");
-    assert!(plan.tasks.is_empty());
-    assert_eq!(plan.meetings.len(), 1);
-}
-
 /// Категория, выбранная при старте, попадает в сессию сразу.
 #[test]
 fn category_at_start() {
@@ -733,11 +684,10 @@ fn category_at_start() {
         .op_start_focus(
             base,
             Some("созвон".into()),
-            false,
+            None,
             None,
             false,
             Some(Category::Meeting),
-            None,
         )
         .unwrap();
     assert!(
@@ -748,130 +698,55 @@ fn category_at_start() {
     assert_eq!(t.sessions[0].category, Some(Category::Meeting));
 }
 
-/// План дня (v0.2): сборка из «Сегодня», раскладка/оценки, отметка → синк,
-/// старт помидорки по задаче с фактом в снапшоте (FR-13…FR-18).
+/// Помидорка по задаче «☀️ Сегодня» (v0.4): точная строка задачи хранится
+/// у сессии и переживает восстановление из журнала — по ней заметка
+/// «что сделано» дописывается результатом под задачу.
 #[test]
-fn plan_lifecycle() {
-    use crate::wal::event::{PlanSection, PlanTask};
-    let base = ts_at(2026, 10, 28, 9, 0);
+fn session_keeps_task_line() {
+    let base = ts_at(2026, 11, 9, 12, 7);
+    let line = "- [ ] ▲ Подготовить обзор проекта [[Разработка]]";
     let mut t = timer();
-    // Таймер создаётся с реальной сегодняшней датой — фиксируем дату начала.
     t.current_date = base.date_naive();
-    let day = base.date_naive();
-
-    // Сборка: две задачи из «Сегодня».
-    let mk = |section: PlanSection,
-              title: &str,
-              marker: Option<&str>,
-              line: Option<&str>,
-              est: Option<u32>| PlanTask {
-        id: Uuid::new_v4(),
-        section,
-        title: title.to_string(),
-        wiki_links: vec!["Ссылка".into()],
-        marker: marker.map(str::to_string),
-        today_note_line: line.map(str::to_string),
-        est_pomodoros: est,
-        done: false,
-        today_note_done: false,
-    };
-    let work = mk(
-        PlanSection::Work,
-        "Разобрать баги дашборда",
-        Some("▲"),
-        Some("- [ ] ▲ Разобрать баги дашборда"),
-        Some(2),
-    );
-    let personal = mk(
-        PlanSection::Personal,
-        "Александрия: претензия",
-        Some("⏫"),
-        None,
-        None,
-    );
-    let events = t
-        .op_build_plan(
-            day,
-            vec![work.clone(), personal.clone()],
-            Some("сырой текст".into()),
-        )
-        .unwrap();
-    apply(&mut t, base, events);
-
-    // Раскладка и оценка правятся.
-    let events = t
-        .op_edit_plan_task(personal.id, Some(PlanSection::Work), Some(1))
-        .unwrap();
-    apply(&mut t, base, events);
-    assert_eq!(t.plan.as_ref().unwrap().tasks[1].section, PlanSection::Work);
-
-    // Старт по задаче: сессия привязана; факт считается по завершённой.
     let events = t
         .op_start_focus(
             base,
-            Some("Разобрать баги дашборда".into()),
-            false,
+            Some("Подготовить обзор".into()),
+            Some(line.into()),
             None,
             false,
             None,
-            Some(work.id),
         )
         .unwrap();
     apply(&mut t, base, events);
-    assert_eq!(t.sessions[0].plan_task_id, Some(work.id));
-    let done = base + chrono::Duration::minutes(25);
-    let events = t.tick(done);
-    apply(&mut t, done, events);
+    assert_eq!(t.sessions[0].task_line.as_deref(), Some(line));
 
-    let snap = t.snapshot(done);
-    let plan = snap.plan.expect("план в снапшоте");
-    assert_eq!(
-        plan.tasks[0].fact_pomodoros, 1,
-        "завершённая помидорка по задаче"
-    );
-    assert!(plan.tasks[0].from_today_note);
+    // Восстановление из журнала: строка читается из события старта.
+    let record = WalRecord {
+        id: Uuid::new_v4(),
+        ts: base,
+        event: SessionStarted {
+            session_id: SID,
+            planned_min: 25,
+            source: SessionSource::Timer,
+            label: Some("Подготовить обзор".into()),
+            today_line: Some(line.into()),
+        }
+        .into(),
+    };
+    let mut restored = timer();
+    restored.begin_replay();
+    restored.fold_replay(&record);
+    assert_eq!(restored.sessions[0].task_line.as_deref(), Some(line));
 
-    // Отметка выполненной: done меняется, today_note_done — только после синка.
-    let events = t.op_set_plan_task_done(work.id, true).unwrap();
-    assert!(!events.is_empty());
-    apply(&mut t, done, events);
-    assert!(
-        t.op_set_plan_task_done(work.id, true).unwrap().is_empty(),
-        "повтор — no-op"
-    );
-    let events = t.op_plan_task_synced(work.id, true, None).unwrap();
-    apply(&mut t, done, events);
-    assert!(t.plan.as_ref().unwrap().tasks[0].today_note_done);
-
-    // Конфликт синка состояние не меняет (только аудит в WAL).
-    let events = t.op_set_plan_task_done(personal.id, true).unwrap();
-    apply(&mut t, done, events);
-    let events = t
-        .op_plan_task_synced(personal.id, true, Some("строка не найдена".into()))
+    // Без задачи — None; пробельная строка задачи — тоже как без задачи.
+    let free = timer();
+    let events = free
+        .op_start_focus(base, None, Some("   ".into()), None, false, None)
         .unwrap();
-    apply(&mut t, done, events);
     assert!(
-        !t.plan.as_ref().unwrap().tasks[1].today_note_done,
-        "конфликт — чекбокс не подтверждён"
+        matches!(&events[0], Event::SessionStarted(e) if e.today_line.is_none()),
+        "пустая строка задачи — как без задачи"
     );
-
-    // Встречи: добавление и вечерняя отметка.
-    let events = t
-        .op_add_meeting("Встреча с аналитиками".into(), None, Some(45))
-        .unwrap();
-    apply(&mut t, done, events);
-    let mid = t.plan.as_ref().unwrap().meetings[0].id;
-    let events = t.op_set_meeting_happened(mid, true).unwrap();
-    apply(&mut t, done, events);
-    assert!(t.snapshot(done).plan.unwrap().meetings[0].happened);
-
-    // Пересборка хранит встречи, заменяет задачи.
-    let fresh = mk(PlanSection::Work, "Свежая задача", None, None, None);
-    let events = t.op_build_plan(day, vec![fresh], None).unwrap();
-    apply(&mut t, done, events);
-    let plan = t.plan.as_ref().unwrap();
-    assert_eq!(plan.tasks.len(), 1);
-    assert_eq!(plan.meetings.len(), 1, "встречи переживают пересборку");
 }
 
 /// Взятый перерыв не предлагается повторно (v0.3.2): после досрочного
@@ -882,13 +757,16 @@ fn taken_break_consumes_proposal_until_next_pomodoro() {
     let base = ts_at(2026, 11, 9, 10, 0);
 
     let events = t
-        .op_start_focus(base, Some("задача".into()), false, None, false, None, None)
+        .op_start_focus(base, Some("задача".into()), None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
     let events = t.tick(done);
     apply(&mut t, done, events);
-    assert!(t.proposed_break().is_some(), "после помидорки перерыв предложен");
+    assert!(
+        t.proposed_break().is_some(),
+        "после помидорки перерыв предложен"
+    );
 
     // Берём перерыв и прерываем досрочно.
     let events = t.op_start_break(done, None, false).unwrap();
@@ -902,7 +780,7 @@ fn taken_break_consumes_proposal_until_next_pomodoro() {
 
     // Старт фокуса проходит без скип-диалога — предложение не висит.
     let events = t
-        .op_start_focus(cut, None, false, None, false, None, None)
+        .op_start_focus(cut, None, None, None, false, None)
         .unwrap();
     apply(&mut t, cut, events);
     assert!(matches!(t.phase, Phase::Focus(_)));
@@ -911,7 +789,10 @@ fn taken_break_consumes_proposal_until_next_pomodoro() {
     let done2 = cut + chrono::Duration::minutes(25);
     let events = t.tick(done2);
     apply(&mut t, done2, events);
-    assert!(t.proposed_break().is_some(), "новая помидорка — новое предложение");
+    assert!(
+        t.proposed_break().is_some(),
+        "новая помидорка — новое предложение"
+    );
 }
 
 /// Скип потребляет предложение ровно один раз (v0.3.2): повторный скип
@@ -922,7 +803,7 @@ fn skip_break_consumes_proposal_once() {
     let base = ts_at(2026, 11, 9, 11, 0);
 
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -932,7 +813,10 @@ fn skip_break_consumes_proposal_once() {
     let events = t.op_skip_break(BreakAction::SkipToShort).unwrap();
     apply(&mut t, done, events);
     assert_eq!(t.bank_min(), 5, "база короткого ушла в банк один раз");
-    assert!(t.proposed_break().is_none(), "скипнутый перерыв не предлагается");
+    assert!(
+        t.proposed_break().is_none(),
+        "скипнутый перерыв не предлагается"
+    );
     assert!(
         t.op_skip_break(BreakAction::SkipPlain).is_err(),
         "повторный скип — «нет предложенного перерыва»"
@@ -951,7 +835,7 @@ fn replay_preserves_consumed_proposal() {
     let mut all: Vec<(DateTime<Local>, Vec<Event>)> = Vec::new();
 
     let events = live
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut live, base, events.clone());
     all.push((base, events));
@@ -991,7 +875,7 @@ fn plain_break_keeps_bank() {
 
     // Банк 5 из скипнутого короткого.
     let events = t
-        .op_start_focus(base, None, false, None, false, None, None)
+        .op_start_focus(base, None, None, None, false, None)
         .unwrap();
     apply(&mut t, base, events);
     let done = base + chrono::Duration::minutes(25);
@@ -1005,7 +889,7 @@ fn plain_break_keeps_bank() {
     let mut now = done;
     for _ in 0..2 {
         let events = t
-            .op_start_focus(now, None, false, None, false, None, None)
+            .op_start_focus(now, None, None, None, false, None)
             .unwrap();
         apply(&mut t, now, events);
         now += chrono::Duration::minutes(25);

@@ -53,17 +53,13 @@ impl Wal {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Wal {
-            dir,
-            current: None,
-        })
+        Ok(Wal { dir, current: None })
     }
 
     /// Каталог по умолчанию: `~/.timeshift/wal`.
     pub fn open_default() -> io::Result<Self> {
-        let home = dirs::home_dir().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "не найден домашний каталог")
-        })?;
+        let home = dirs::home_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "не найден домашний каталог"))?;
         Self::open(home.join(".timeshift").join("wal"))
     }
 
@@ -112,7 +108,11 @@ impl Wal {
             let file = OpenOptions::new().create(true).append(true).open(path)?;
             self.current = Some(CurrentFile { date, file });
         }
-        Ok(&mut self.current.as_mut().expect("файл только что установлен").file)
+        Ok(&mut self
+            .current
+            .as_mut()
+            .expect("файл только что установлен")
+            .file)
     }
 }
 
@@ -141,7 +141,12 @@ pub fn read_all(dir: impl AsRef<Path>) -> Result<Playback, WalError> {
     };
     let mut dated: Vec<(NaiveDate, usize, WalRecord)> = Vec::new();
     for date in dates {
-        read_file(&dir.as_ref().join(format!("{date}.jsonl")), date, &mut dated, &mut playback.skipped_lines)?;
+        read_file(
+            &dir.as_ref().join(format!("{date}.jsonl")),
+            date,
+            &mut dated,
+            &mut playback.skipped_lines,
+        )?;
     }
     dated.sort_by_key(|a| a.2.ts);
     playback.events = dated.into_iter().map(|(_, _, r)| r).collect();

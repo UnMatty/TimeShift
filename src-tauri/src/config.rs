@@ -1,13 +1,12 @@
-//! Конфиг приложения: `~/.timeshift/config.toml` (ARCHITECTURE §10).
+//! Конфиг приложения: `~/.timeshift/config.toml`.
 //!
-//! Секреты (пароль БД, ключи vault/LLM) живут только в этом файле
-//! и Keychain — в репозиторий не попадают. Все поля имеют осмысленные
-//! значения по умолчанию: свежая установка работает на WAL-файлах без
-//! Docker и Obsidian (v0.3 «Модули»).
+//! Секреты (ключ Obsidian) живут только в этом файле — в репозиторий не
+//! попадают. Все поля имеют значения по умолчанию: свежая установка сразу
+//! работает с таймером и парковкой; для чеклиста достаточно задать
+//! `[vault] api_url` и `api_key`.
 //!
-//! Легаси-совместимость: конфиги до v0.3 имели только `[db] url`
-//! (Postgres-реплика). Отсутствие `backend` при заданном `url`
-//! трактуется как Postgres; явный `backend = "none"` выключает реплику.
+//! Неизвестные секции игнорируются: в конфиге, оставшемся от версий до v0.4,
+//! может лежать `[db]` (реплики журнала) — приложение его не читает.
 
 use std::path::PathBuf;
 
@@ -16,81 +15,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
-    pub db: DbConfig,
-    #[serde(default)]
     pub timer: TimerConfig,
     #[serde(default)]
     pub vault: VaultConfig,
     #[serde(default)]
-    pub llm: LlmConfig,
+    pub hotkeys: HotkeysConfig,
     #[serde(default)]
     pub app: AppConfig,
-}
-
-/// Подключаемый бэкенд реплики WAL (v0.3). Сам WAL — всегда источник истины;
-/// бэкенд лишь доставляет журнал в реляционное хранилище.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DbBackend {
-    /// Только WAL-файлы, без реплики (свежая установка).
-    #[default]
-    None,
-    /// Локальный SQLite-файл (`~/.timeshift/timeshift.db` по умолчанию).
-    Sqlite,
-    /// Postgres в существующем контейнере (как до v0.3).
-    Postgres,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DbConfig {
-    /// Явный выбор бэкенда. `None` (поле отсутствует) = легаси-режим:
-    /// бэкенд выводится из `url` (для совместимости с конфигами до v0.3).
-    #[serde(default)]
-    pub backend: Option<DbBackend>,
-    /// Postgres: строка подключения; SQLite: путь к файлу.
-    #[serde(default)]
-    pub url: Option<String>,
-}
-
-fn default_db_url() -> String {
-    "postgresql://timeshift@localhost:5432/timeshift".into()
-}
-
-/// Путь SQLite-файла по умолчанию (рядом с WAL).
-fn default_sqlite_path() -> String {
-    dirs::home_dir()
-        .map(|h| {
-            h.join(".timeshift")
-                .join("timeshift.db")
-                .display()
-                .to_string()
-        })
-        .unwrap_or_else(|| "timeshift.db".into())
-}
-
-impl DbConfig {
-    /// Резолюция к фактическому бэкенду и строке подключения.
-    /// Гарантии: Sqlite → url всегда задан (дефолт-путь); Postgres →
-    /// url либо задан, либо легаси-дефолт.
-    pub fn effective(&self) -> (DbBackend, Option<String>) {
-        match self.backend {
-            Some(DbBackend::None) => (DbBackend::None, None),
-            Some(DbBackend::Sqlite) => (
-                DbBackend::Sqlite,
-                Some(self.url.clone().unwrap_or_else(default_sqlite_path)),
-            ),
-            Some(DbBackend::Postgres) => (
-                DbBackend::Postgres,
-                Some(self.url.clone().unwrap_or_else(default_db_url)),
-            ),
-            // Легаси: поле backend отсутствует. Конфиги до v0.3 имели только
-            // url (Postgres-строка); url нет — свежая установка, работаем на файлах.
-            None => match &self.url {
-                Some(u) => (DbBackend::Postgres, Some(u.clone())),
-                None => (DbBackend::None, None),
-            },
-        }
-    }
 }
 
 /// Длительности помидорки (PRD FR-1): классика 25/5/15, длинный после 4-х.
@@ -137,31 +68,36 @@ fn default_gap() -> i64 {
     10
 }
 
-/// Доступ к хранилищу Obsidian через Local REST API (v0.2, ARCHITECTURE §3.4).
-/// Подключаемый модуль (v0.3): без ключей или с `enabled = false` приложение
-/// полноценно работает без Obsidian.
+/// Доступ к хранилищу Obsidian через Local REST API.
+///
+/// Чеклист «☀️ Сегодня» — единственный источник правды о задачах дня, поэтому
+/// без настроенного модуля чеклист недоступен (только для чтения из кэша),
+/// а таймер и парковка работают как прежде.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultConfig {
-    /// Тумблер модуля (v0.3). По умолчанию включён — но активность всё равно
-    /// требует api_url/api_key; false выключает жёстко, даже при наличии ключей.
+    /// Тумблер модуля: false выключает жёстко, даже при наличии ключей.
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub api_url: Option<String>,
-    /// Bearer-ключ плагина. Прецедент — пароль БД в этом же конфиге; переезд
-    /// в Keychain — отдельным шагом по решению владельца.
+    /// Bearer-ключ плагина. Живёт в этом же файле; переезд в Keychain —
+    /// отдельный шаг по решению владельца.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Заметка дневного чеклиста (путь в хранилище).
+    #[serde(default = "default_today_path")]
+    pub today_path: String,
 }
 
 impl Default for VaultConfig {
     fn default() -> Self {
         // Derived Default дал бы enabled = false и выключил бы Obsidian
-        // у всех существующих пользователей после первого сохранения конфига.
+        // у всех после первого сохранения конфига.
         Self {
             enabled: true,
             api_url: None,
             api_key: None,
+            today_path: default_today_path(),
         }
     }
 }
@@ -177,19 +113,56 @@ fn default_true() -> bool {
     true
 }
 
-/// Подготовка к v0.3: OpenAI-совместимый endpoint для вечернего обзора.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LlmConfig {
-    #[serde(default)]
-    pub base_url: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
+fn default_today_path() -> String {
+    "☀️ Сегодня.md".into()
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+/// Глобальные хоткеи в формате Tauri (`CmdOrCtrl+Alt+Space`), v0.4.
+/// Оба настраиваются на экране «Настройки».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeysConfig {
+    /// Открыть панель на чеклисте «☀️ Сегодня».
+    #[serde(default = "default_hotkey_today")]
+    pub today: String,
+    /// Открыть парковку мыслей.
+    #[serde(default = "default_hotkey_park")]
+    pub park: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            today: default_hotkey_today(),
+            park: default_hotkey_park(),
+        }
+    }
+}
+
+// Комбинации через Alt: Cmd+Shift+Space и Cmd+Shift+P заняты в VS Code
+// (подсказка параметров, палитра команд), Cmd+Shift+P — ещё и в Obsidian.
+fn default_hotkey_today() -> String {
+    "CmdOrCtrl+Alt+Space".into()
+}
+fn default_hotkey_park() -> String {
+    "CmdOrCtrl+Alt+P".into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub autostart: bool,
+    /// Панель поверх остальных окон.
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            always_on_top: true,
+        }
+    }
 }
 
 impl Config {
@@ -229,93 +202,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_install_stays_on_files() {
-        // Нет ни конфига, ни полей — работаем на WAL-файлах.
-        let (b, u) = DbConfig::default().effective();
-        assert_eq!(b, DbBackend::None);
-        assert_eq!(u, None);
-    }
-
-    #[test]
-    fn legacy_url_without_backend_means_postgres() {
-        let cfg: DbConfig =
-            toml::from_str(r#"url = "postgresql://timeshift@localhost:5432/timeshift""#)
-                .expect("легаси-конфиг");
-        let (b, u) = cfg.effective();
-        assert_eq!(b, DbBackend::Postgres);
-        assert_eq!(
-            u.as_deref(),
-            Some("postgresql://timeshift@localhost:5432/timeshift")
-        );
-    }
-
-    #[test]
-    fn explicit_none_overrides_url() {
-        let cfg: DbConfig = toml::from_str(
-            r#"backend = "none"
-url = "postgresql://x""#,
-        )
-        .expect("явный none");
-        let (b, u) = cfg.effective();
-        assert_eq!(b, DbBackend::None);
-        assert_eq!(u, None);
-    }
-
-    #[test]
-    fn sqlite_gets_default_path() {
-        let cfg: DbConfig = toml::from_str(r#"backend = "sqlite""#).expect("sqlite");
-        let (b, u) = cfg.effective();
-        assert_eq!(b, DbBackend::Sqlite);
-        let path = u.expect("дефолт-путь");
-        assert!(
-            path.ends_with(".timeshift/timeshift.db"),
-            "неожиданный путь: {path}"
-        );
-    }
-
-    #[test]
-    fn sqlite_keeps_explicit_path() {
-        let cfg: DbConfig = toml::from_str(
-            r#"backend = "sqlite"
-url = "/tmp/my.db""#,
-        )
-        .expect("sqlite");
-        let (_, u) = cfg.effective();
-        assert_eq!(u.as_deref(), Some("/tmp/my.db"));
-    }
-
-    #[test]
-    fn postgres_without_url_uses_legacy_default() {
-        let cfg: DbConfig = toml::from_str(r#"backend = "postgres""#).expect("postgres");
-        let (b, u) = cfg.effective();
-        assert_eq!(b, DbBackend::Postgres);
-        assert_eq!(
-            u.as_deref(),
-            Some("postgresql://timeshift@localhost:5432/timeshift")
-        );
-    }
-
-    #[test]
-    fn backend_roundtrips_through_toml() {
-        let cfg: Config = toml::from_str(
-            r#"[db]
-backend = "sqlite"
-url = "/tmp/x.db"
-
-[vault]
-enabled = false
-"#,
-        )
-        .expect("round-trip");
-        assert_eq!(cfg.db.backend, Some(DbBackend::Sqlite));
-        assert!(!cfg.vault.enabled);
-    }
-
-    #[test]
-    fn vault_defaults_to_enabled() {
+    fn vault_defaults_to_enabled_and_today_path() {
         let cfg = VaultConfig::default();
         assert!(cfg.enabled);
         assert!(!cfg.is_active(), "без ключей не активен");
+        assert_eq!(cfg.today_path, "☀️ Сегодня.md");
     }
 
     #[test]
@@ -327,5 +218,61 @@ api_key = "secret""#,
         )
         .expect("выключенный vault");
         assert!(!cfg.is_active());
+    }
+
+    #[test]
+    fn vault_today_path_is_configurable() {
+        let cfg: VaultConfig =
+            toml::from_str(r#"today_path = "00 Inbox/черновик.md""#).expect("путь");
+        assert_eq!(cfg.today_path, "00 Inbox/черновик.md");
+        assert!(cfg.enabled, "остальные поля — дефолты");
+    }
+
+    #[test]
+    fn hotkeys_and_window_have_defaults() {
+        let cfg = Config::default();
+        assert_eq!(cfg.hotkeys.today, "CmdOrCtrl+Alt+Space");
+        assert_eq!(cfg.hotkeys.park, "CmdOrCtrl+Alt+P");
+        assert!(cfg.app.always_on_top);
+        assert!(!cfg.app.autostart);
+    }
+
+    #[test]
+    fn hotkeys_roundtrip_through_toml() {
+        let cfg: Config = toml::from_str(
+            r#"[hotkeys]
+today = "CmdOrCtrl+Shift+Space"
+park = "CmdOrCtrl+Shift+P"
+
+[app]
+always_on_top = false
+"#,
+        )
+        .expect("round-trip");
+        assert_eq!(cfg.hotkeys.park, "CmdOrCtrl+Shift+P");
+        assert_eq!(cfg.hotkeys.today, "CmdOrCtrl+Shift+Space");
+        assert!(!cfg.app.always_on_top);
+        // Частичный конфиг: отсутствующее поле получает дефолт.
+        let partial: HotkeysConfig = toml::from_str(r#"park = "CmdOrCtrl+Shift+P""#).unwrap();
+        assert_eq!(partial.today, "CmdOrCtrl+Alt+Space");
+    }
+
+    #[test]
+    fn legacy_db_section_is_ignored() {
+        // Конфиг версий до v0.4 с репликой Postgres читается, секция `[db]` не мешает.
+        let cfg: Config = toml::from_str(
+            r#"[db]
+backend = "postgres"
+url = "postgresql://timeshift@localhost:5432/timeshift"
+
+[vault]
+enabled = true
+api_url = "https://127.0.0.1:27124"
+api_key = "secret"
+"#,
+        )
+        .expect("легаси-конфиг");
+        assert!(cfg.vault.is_active());
+        assert_eq!(cfg.timer.focus_min, 25);
     }
 }

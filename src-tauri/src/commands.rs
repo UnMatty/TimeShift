@@ -1,30 +1,39 @@
-//! Слой Tauri-команд (WP-3): валидация операции → события в WAL → fold →
+//! Слой Tauri-команд: валидация операции → события в WAL → fold →
 //! снимок в UI. Один и тот же `run_op` используют и команды окна, и меню трея.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{Local, NaiveTime};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
-use crate::config::{Config, DbBackend, TimerConfig};
-use crate::timer::{OpError, Snapshot, Timer};
-use crate::vault::TODAY_NOTE_PATH;
-use crate::vault::client::{VaultClient, VaultError};
-use crate::vault::today::{TodayTask, parse_today};
+use crate::config::{Config, TimerConfig};
+use crate::timer::{OpError, PhaseView, Snapshot, Timer};
+use crate::vault::cache;
+use crate::vault::client::{SearchHit, VaultClient, VaultError, rank_notes};
+use crate::vault::today::{
+    EditError, MARKERS, TodayDoc, TodayStatus, TodayView, compose_task_line, is_date, wiki_link_for,
+};
 use crate::wal::Wal;
 use crate::wal::event::{WalRecord, *};
+
+const VAULT_OFFLINE: &str = "Obsidian недоступен — проверьте, что он запущен";
 
 /// Общее состояние приложения.
 pub struct AppState {
     pub timer: Mutex<Timer>,
     pub wal: Mutex<Wal>,
     pub config: Mutex<Config>,
-    pub db_online: Arc<AtomicBool>,
-    /// Хендл трея для обновления заголовка (ставится в setup).
+    /// Хендл иконки трея для обновления заголовка (ставится в setup).
     pub tray: OnceLock<tauri::tray::TrayIcon>,
+    /// Правки «☀️ Сегодня» — по одной: чтение, изменение и запись не перебегают друг друга.
+    pub vault_lock: tokio::sync::Mutex<()>,
+    /// Хендлы пунктов меню трея (ставится в setup) — включаются по фазе таймера.
+    pub tray_items: OnceLock<crate::TrayItems>,
+    /// Какой хоткей не зарегистрировался (занят другим приложением или
+    /// не распознан) — показывается на экране настроек.
+    pub hotkey_error: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -33,18 +42,11 @@ impl AppState {
             timer: Mutex::new(timer),
             wal: Mutex::new(wal),
             config: Mutex::new(config),
-            db_online: Arc::new(AtomicBool::new(false)),
             tray: OnceLock::new(),
+            vault_lock: tokio::sync::Mutex::new(()),
+            tray_items: OnceLock::new(),
+            hotkey_error: Mutex::new(None),
         }
-    }
-
-    /// Клон флага «БД онлайн» для фоновых задач.
-    pub fn db_online_flag(&self) -> Arc<AtomicBool> {
-        self.db_online.clone()
-    }
-
-    pub fn db_online(&self) -> bool {
-        self.db_online.load(Ordering::Relaxed)
     }
 }
 
@@ -62,6 +64,16 @@ pub enum CmdError {
     },
 }
 
+impl CmdError {
+    /// Текст ошибки для показа владельцу.
+    pub fn message(self) -> String {
+        match self {
+            CmdError::GapNeeded { minutes } => format!("разрыв {minutes} мин — нужна причина"),
+            CmdError::Message { text } => text,
+        }
+    }
+}
+
 impl From<OpError> for CmdError {
     fn from(e: OpError) -> Self {
         match e {
@@ -71,41 +83,6 @@ impl From<OpError> for CmdError {
             },
         }
     }
-}
-
-impl From<VaultError> for CmdError {
-    fn from(e: VaultError) -> Self {
-        CmdError::Message {
-            text: e.to_string(),
-        }
-    }
-}
-
-/// Клиент хранилища из текущего конфига. Модуль выключен или не настроен —
-/// внятная ошибка (vault-петля такие ошибки молча пропускает).
-pub fn vault_client(app: &AppHandle) -> Result<VaultClient, CmdError> {
-    let state = app.state::<AppState>();
-    let cfg = state.config.lock().expect("конфиг");
-    if !cfg.vault.enabled {
-        return Err(CmdError::Message {
-            text: "модуль Obsidian выключен в настройках".into(),
-        });
-    }
-    let url = cfg
-        .vault
-        .api_url
-        .as_deref()
-        .ok_or_else(|| CmdError::Message {
-            text: "хранилище не настроено: нет api_url в ~/.timeshift/config.toml".into(),
-        })?;
-    let key = cfg
-        .vault
-        .api_key
-        .as_deref()
-        .ok_or_else(|| CmdError::Message {
-            text: "хранилище не настроено: нет api_key в ~/.timeshift/config.toml".into(),
-        })?;
-    VaultClient::new(url, key).map_err(|e| CmdError::Message { text: e })
 }
 
 /// Исполняет операцию: события → WAL → fold → снимок. Общая для окна и трея.
@@ -166,7 +143,7 @@ pub fn notify_side_effects(app: &AppHandle, records: &[WalRecord]) {
                 notify(
                     app,
                     "🍅 Помидорка завершена",
-                    &format!("{planned} минут фокуса. Пора на {break_hint}."),
+                    &format!("Помидорка {planned} мин — готово. Пора на {break_hint}."),
                 );
             }
             Event::BreakEvent(e)
@@ -214,8 +191,8 @@ pub fn maybe_notify_bank(app: &AppHandle) {
     if bank >= 15 {
         notify(
             app,
-            "У тебя в банке отдыха лежит минут",
-            &format!("{bank} минут нерастраченного отдыха — потрать их на перерыве."),
+            &format!("У тебя в банке отдыха лежит {bank} минут"),
+            "Нерастраченный отдых — потрать его на перерыве.",
         );
     }
 }
@@ -230,13 +207,14 @@ pub(crate) fn notify(app: &AppHandle, title: &str, body: &str) {
         .ok();
 }
 
-/// Обновляет заголовок иконки в меню-баре (ARCHITECTURE §7).
+/// Обновляет заголовок иконки в меню-баре и включает в меню только действия,
+/// уместные в текущей фазе таймера.
 pub fn update_tray(app: &AppHandle, snap: &Snapshot) {
     let state = app.state::<AppState>();
     let Some(tray) = state.tray.get() else { return };
     let title = match &snap.phase {
-        crate::timer::PhaseView::Idle => "◦".into(),
-        crate::timer::PhaseView::Focus {
+        PhaseView::Idle => "◦".into(),
+        PhaseView::Focus {
             planned_min,
             elapsed_secs,
             paused,
@@ -246,7 +224,7 @@ pub fn update_tray(app: &AppHandle, snap: &Snapshot) {
             let mark = if *paused { "⏸" } else { "🍅" };
             format!("{mark} {}:{:02}", remaining / 60, remaining % 60)
         }
-        crate::timer::PhaseView::Break {
+        PhaseView::Break {
             break_kind,
             remaining_secs,
             ..
@@ -260,6 +238,26 @@ pub fn update_tray(app: &AppHandle, snap: &Snapshot) {
         }
     };
     tray.set_title(Some(title.as_str())).ok();
+
+    let Some(items) = state.tray_items.get() else {
+        return;
+    };
+    let idle = matches!(snap.phase, PhaseView::Idle);
+    let focus = matches!(snap.phase, PhaseView::Focus { .. });
+    let paused = matches!(snap.phase, PhaseView::Focus { paused: true, .. });
+    let break_running = matches!(snap.phase, PhaseView::Break { .. });
+    let _ = items.start.set_enabled(idle);
+    let _ = items.pause.set_enabled(focus && !paused);
+    let _ = items.resume.set_enabled(paused);
+    let _ = items.complete.set_enabled(focus);
+    let _ = items.void_item.set_enabled(focus);
+    let _ = items.start_break.set_enabled(idle);
+    let _ = items.bank_break.set_enabled(idle && snap.bank_min > 0);
+    let _ = items.end_break.set_enabled(break_running);
+    let _ = items
+        .skip
+        .set_enabled(idle && snap.proposed_break.is_some());
+    let _ = items.close_day.set_enabled(idle && !snap.day_closed);
 }
 
 // ---------------------------------------------------------------------------
@@ -272,56 +270,25 @@ pub fn get_snapshot(app: AppHandle) -> Snapshot {
     state.timer.lock().expect("таймер").snapshot(Local::now())
 }
 
-#[tauri::command]
-pub fn db_status(app: AppHandle) -> bool {
-    app.state::<AppState>().db_online()
-}
-
+/// `task_line` — точная строка задачи в «☀️ Сегодня», если помидорка идёт
+/// по задаче чеклиста (v0.4); `label` — подпись (для задачи — короткий заголовок).
 #[tauri::command]
 pub fn start_focus(
     app: AppHandle,
     label: Option<String>,
-    confidential: bool,
     gap_reason: Option<String>,
     gap_as_rest: bool,
     category: Option<Category>,
-    plan_task_id: Option<Uuid>,
+    task_line: Option<String>,
 ) -> Result<Snapshot, CmdError> {
-    // Старт по задаче плана: подпись берём из задачи, категорию наследуем из
-    // секции (FR-13), если пользователь не выбрал свою.
-    let resolved = plan_task_id.map(|id| {
-        let state = app.state::<AppState>();
-        let timer = state.timer.lock().expect("таймер");
-        timer
-            .plan
-            .as_ref()
-            .and_then(|p| p.tasks.iter().find(|t| t.id == id))
-            .map(|t| (t.title.clone(), t.section))
-    });
-    let (task_label, task_category) = resolved
-        .flatten()
-        .unwrap_or_else(|| (String::new(), PlanSection::Work));
-    let label = match (&label, plan_task_id.is_some()) {
-        (Some(l), _) => Some(l.clone()),
-        (None, true) => Some(task_label),
-        (None, false) => None,
-    };
-    let category = category.or_else(|| {
-        plan_task_id.map(|_| match task_category {
-            PlanSection::Work => Category::Work,
-            PlanSection::Personal => Category::Personal,
-        })
-    });
-
     let snap = run_op(&app, |t| {
         t.op_start_focus(
             Local::now(),
             label,
-            confidential,
+            task_line,
             gap_reason,
             gap_as_rest,
             category,
-            plan_task_id,
         )
     })?;
     maybe_notify_bank(&app);
@@ -404,9 +371,57 @@ pub fn resolve_thought(
     run_op(&app, |t| t.op_resolve_thought(thought_id, resolution))
 }
 
+/// Заметка «что сделано» и исход записи результата в «☀️ Сегодня».
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NoteOutcome {
+    pub snap: Snapshot,
+    /// Почему результат не попал под задачу — заметка всё равно сохранена у помидорки.
+    pub notice: Option<String>,
+}
+
+/// Заметка помидорки. Если помидорка шла по задаче чеклиста, текст дописывается
+/// результатом под задачу в «☀️ Сегодня»; повторное сохранение заменяет прежние
+/// строки этой сессии.
 #[tauri::command]
-pub fn set_note(app: AppHandle, session_id: Uuid, note: String) -> Result<Snapshot, CmdError> {
-    run_op(&app, |t| t.op_set_note(session_id, note))
+pub async fn set_note(
+    app: AppHandle,
+    session_id: Uuid,
+    note: String,
+) -> Result<NoteOutcome, CmdError> {
+    // Что было у сессии до правки: задача и прежний текст — по нему в заметке
+    // находятся строки прошлой записи.
+    let (task_line, old_note) = {
+        let state = app.state::<AppState>();
+        let timer = state.timer.lock().expect("таймер");
+        timer
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| (s.task_line.clone(), s.note.clone()))
+            .ok_or(OpError::UnknownSession)?
+    };
+    let snap = run_op(&app, |t| t.op_set_note(session_id, note.clone()))?;
+    let Some(line) = task_line else {
+        return Ok(NoteOutcome { snap, notice: None });
+    };
+    let old: Vec<String> = old_note
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let notice = match edit_today(&app, move |doc| doc.replace_results(&line, &old, &note)).await {
+        Ok(_) => None,
+        Err(TodayEditError::Edit(EditError::LineNotFound)) => {
+            Some("Задачи уже нет в «☀️ Сегодня» — заметка сохранена у помидорки".into())
+        }
+        Err(other) => Some(format!(
+            "Результат не записан в «☀️ Сегодня» ({}) — заметка сохранена у помидорки",
+            CmdError::from(other).message()
+        )),
+    };
+    Ok(NoteOutcome { snap, notice })
 }
 
 #[tauri::command]
@@ -450,163 +465,319 @@ pub fn close_day(app: AppHandle) -> Result<Snapshot, CmdError> {
 }
 
 // ---------------------------------------------------------------------------
-// План дня (v0.2, PRD FR-14…FR-18)
+// Чеклист «☀️ Сегодня» (v0.4): заметка — единственный источник правды о задачах.
+// Каждая правка — свежее чтение → изменение → запись под одним замком.
 // ---------------------------------------------------------------------------
 
-/// Импорт плана из «☀️ Сегодня»: свежее чтение → парсер → событие PlanBuilt.
-/// Ноль чекбоксов — не тихий пустой план, а внятная ошибка (ARCH §9).
-/// Модуль Obsidian не активен — план ведётся вручную, импорт подсказывает об этом.
-#[tauri::command]
-pub async fn build_plan_from_today(app: AppHandle) -> Result<Snapshot, CmdError> {
-    {
-        let state = app.state::<AppState>();
-        let cfg = state.config.lock().expect("конфиг");
-        if !cfg.vault.is_active() {
-            return Err(CmdError::Message {
-                text: "Obsidian не подключён: модуль выключен или не заданы api_url/api_key. Добавьте задачи вручную — план работает и без «☀️ Сегодня».".into(),
-            });
-        }
+impl From<VaultError> for CmdError {
+    fn from(e: VaultError) -> Self {
+        let text = match &e {
+            VaultError::Transport(_) => VAULT_OFFLINE.into(),
+            other => other.to_string(),
+        };
+        CmdError::Message { text }
     }
-    let client = vault_client(&app)?;
-    let raw = client.read_note(TODAY_NOTE_PATH).await?;
-    let note = parse_today(&raw);
-    if note.is_empty() {
+}
+
+/// Ошибка правки чеклиста: `Edit` значит «заметка изменилась, действие отменено»,
+/// остальное — хранилище недоступно или не настроено.
+enum TodayEditError {
+    Vault(VaultError),
+    Edit(EditError),
+    Inactive,
+    NoPath,
+}
+
+impl From<TodayEditError> for CmdError {
+    fn from(e: TodayEditError) -> Self {
+        let text = match e {
+            TodayEditError::Vault(VaultError::Transport(_)) => VAULT_OFFLINE.into(),
+            TodayEditError::Vault(other) => other.to_string(),
+            TodayEditError::Edit(e) => e.to_string(),
+            TodayEditError::Inactive => "модуль Obsidian выключен в настройках".into(),
+            TodayEditError::NoPath => "не задан путь заметки чеклиста в настройках".into(),
+        };
+        CmdError::Message { text }
+    }
+}
+
+fn vault_is_active(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    state.config.lock().expect("конфиг").vault.is_active()
+}
+
+/// Клиент хранилища из текущего конфига. Модуль выключен или не настроен —
+/// внятная ошибка.
+pub fn vault_client(app: &AppHandle) -> Result<VaultClient, CmdError> {
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().expect("конфиг");
+    if !cfg.vault.enabled {
         return Err(CmdError::Message {
-            text:
-                "в «☀️ Сегодня» не нашлось ни одного чекбокса — заметка пустая или формат изменился"
-                    .into(),
+            text: "модуль Obsidian выключен в настройках".into(),
         });
     }
-    let day = {
-        let state = app.state::<AppState>();
-        state.timer.lock().expect("таймер").current_date
-    };
-    let tasks: Vec<PlanTask> = note.tasks.into_iter().map(today_task_into_plan).collect();
-    run_op(&app, |t| t.op_build_plan(day, tasks, Some(raw)))
+    let url = cfg
+        .vault
+        .api_url
+        .as_deref()
+        .ok_or_else(|| CmdError::Message {
+            text: "хранилище не настроено: нет api_url в ~/.timeshift/config.toml".into(),
+        })?;
+    let key = cfg
+        .vault
+        .api_key
+        .as_deref()
+        .ok_or_else(|| CmdError::Message {
+            text: "хранилище не настроено: нет api_key в ~/.timeshift/config.toml".into(),
+        })?;
+    VaultClient::new(url, key).map_err(|e| CmdError::Message { text: e })
 }
 
-fn today_task_into_plan(t: TodayTask) -> PlanTask {
-    PlanTask {
-        id: Uuid::new_v4(),
-        section: t.section,
-        title: t.title,
-        wiki_links: t.wiki_links,
-        marker: t.marker,
-        today_note_line: Some(t.raw_line),
-        est_pomodoros: None,
-        done: t.done,
-        today_note_done: t.done,
+fn today_path(app: &AppHandle) -> Result<String, TodayEditError> {
+    let state = app.state::<AppState>();
+    let path = state
+        .config
+        .lock()
+        .expect("конфиг")
+        .vault
+        .today_path
+        .trim()
+        .to_string();
+    if path.is_empty() {
+        Err(TodayEditError::NoPath)
+    } else {
+        Ok(path)
     }
 }
 
-#[tauri::command]
-pub fn add_plan_task(
-    app: AppHandle,
-    section: PlanSection,
-    title: String,
-    est_pomodoros: Option<u32>,
-) -> Result<Snapshot, CmdError> {
-    run_op(&app, |t| t.op_add_plan_task(section, title, est_pomodoros))
-}
-
-#[tauri::command]
-pub fn remove_plan_task(app: AppHandle, task_id: Uuid) -> Result<Snapshot, CmdError> {
-    run_op(&app, |t| t.op_remove_plan_task(task_id))
-}
-
-/// Раскладка по секциям и/или оценка; null/отсутствие поля = не менять.
-#[tauri::command]
-pub fn edit_plan_task(
-    app: AppHandle,
-    task_id: Uuid,
-    section: Option<PlanSection>,
-    est_pomodoros: Option<u32>,
-) -> Result<Snapshot, CmdError> {
-    run_op(&app, |t| {
-        t.op_edit_plan_task(task_id, section, est_pomodoros)
-    })
-}
-
-#[tauri::command]
-pub fn set_plan_task_done(app: AppHandle, task_id: Uuid, done: bool) -> Result<Snapshot, CmdError> {
-    run_op(&app, |t| t.op_set_plan_task_done(task_id, done))
-}
-
-#[tauri::command]
-pub fn add_meeting(
-    app: AppHandle,
-    title: String,
-    starts_at: Option<String>,
-    duration_min: Option<i64>,
-) -> Result<Snapshot, CmdError> {
-    let starts_at =
-        match starts_at.as_deref() {
-            None | Some("") => None,
-            Some(hhmm) => {
-                use chrono::TimeZone as _;
-                let time =
-                    NaiveTime::parse_from_str(hhmm, "%H:%M").map_err(|_| CmdError::Message {
-                        text: "время встречи в формате ЧЧ:ММ".into(),
-                    })?;
-                let naive = Local::now().date_naive().and_time(time);
-                Some(Local.from_local_datetime(&naive).single().ok_or_else(|| {
-                    CmdError::Message {
-                        text: "некорректное локальное время встречи".into(),
-                    }
-                })?)
+/// Свежее чтение заметки; пока Obsidian закрыт — последний успешный снимок
+/// из кэша, только для чтения.
+async fn load_today(app: &AppHandle) -> Result<TodayView, CmdError> {
+    if !vault_is_active(app) {
+        let day = Local::now().date_naive();
+        return Ok(TodayDoc::parse("").view(TodayStatus::NotConfigured, day));
+    }
+    let client = vault_client(app)?;
+    let path = today_path(app)?;
+    let state = app.state::<AppState>();
+    let _guard = state.vault_lock.lock().await;
+    let view = match client.read_note(&path).await {
+        Ok(text) => {
+            let day = Local::now().date_naive();
+            cache::write(day, &text);
+            TodayDoc::parse(&text).view(TodayStatus::Online, day)
+        }
+        Err(VaultError::Transport(_)) => match cache::read() {
+            Some(cached) => TodayDoc::parse(&cached.text).view(TodayStatus::Cached, cached.day),
+            None => {
+                return Err(CmdError::Message {
+                    text: VAULT_OFFLINE.into(),
+                });
             }
-        };
-    run_op(&app, |t| t.op_add_meeting(title, starts_at, duration_min))
+        },
+        Err(other) => return Err(other.into()),
+    };
+    Ok(view)
+}
+
+/// Прочитать → изменить → записать; возвращает снимок уже записанной заметки.
+async fn edit_today<F>(app: &AppHandle, edit: F) -> Result<TodayView, TodayEditError>
+where
+    F: FnOnce(&mut TodayDoc) -> Result<(), EditError>,
+{
+    if !vault_is_active(app) {
+        return Err(TodayEditError::Inactive);
+    }
+    let client = vault_client(app).map_err(|_| TodayEditError::Inactive)?;
+    let path = today_path(app)?;
+    let state = app.state::<AppState>();
+    let _guard = state.vault_lock.lock().await;
+    // Свежее чтение обязательно: заметку мог переписать Obsidian или агент.
+    let raw = client
+        .read_note(&path)
+        .await
+        .map_err(TodayEditError::Vault)?;
+    let mut doc = TodayDoc::parse(&raw);
+    edit(&mut doc).map_err(TodayEditError::Edit)?;
+    client
+        .write_note(&path, &doc.text())
+        .await
+        .map_err(TodayEditError::Vault)?;
+    let day = Local::now().date_naive();
+    cache::write(day, &doc.text());
+    Ok(doc.view(TodayStatus::Online, day))
+}
+
+/// Текст в одну строку: для поля результата и строки задачи.
+fn single_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[tauri::command]
-pub fn set_meeting_happened(
+pub async fn today_load(app: AppHandle) -> Result<TodayView, CmdError> {
+    load_today(&app).await
+}
+
+/// Галочка: `done` — целевое состояние, а не «переключить».
+#[tauri::command]
+pub async fn today_toggle(
     app: AppHandle,
-    meeting_id: Uuid,
-    happened: bool,
-) -> Result<Snapshot, CmdError> {
-    run_op(&app, |t| t.op_set_meeting_happened(meeting_id, happened))
+    task_line: String,
+    done: bool,
+) -> Result<TodayView, CmdError> {
+    edit_today(&app, move |doc| doc.set_done(&task_line, done))
+        .await
+        .map_err(CmdError::from)
+}
+
+#[tauri::command]
+pub async fn today_add_result(
+    app: AppHandle,
+    task_line: String,
+    text: String,
+) -> Result<TodayView, CmdError> {
+    let text = single_line(&text);
+    if text.is_empty() {
+        return Err(CmdError::Message {
+            text: "пустой результат".into(),
+        });
+    }
+    edit_today(&app, move |doc| doc.add_result(&task_line, &text))
+        .await
+        .map_err(CmdError::from)
+}
+
+/// Пустой текст удаляет подстроку результата.
+#[tauri::command]
+pub async fn today_edit_result(
+    app: AppHandle,
+    old_line: String,
+    text: String,
+) -> Result<TodayView, CmdError> {
+    let text = single_line(&text);
+    edit_today(&app, move |doc| doc.edit_result(&old_line, &text))
+        .await
+        .map_err(CmdError::from)
+}
+
+/// Строку задачи по конвенции собирает приложение: `- [ ] {маркер }текст[[связь]] (до ГГГГ-ММ-ДД)`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn today_add_task(
+    app: AppHandle,
+    section: String,
+    marker: Option<String>,
+    text: String,
+    link: Option<String>,
+    due: Option<String>,
+) -> Result<TodayView, CmdError> {
+    let text = single_line(&text);
+    if text.is_empty() {
+        return Err(CmdError::Message {
+            text: "пустая задача".into(),
+        });
+    }
+    let due = due.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    if let Some(d) = due.as_deref()
+        && !is_date(d)
+    {
+        return Err(CmdError::Message {
+            text: format!("срок в формате ГГГГ-ММ-ДД, получено «{d}»"),
+        });
+    }
+    // Чужой маркер не пишем: в конвенции только ⏫ ▲ ⚡ 🌱 ⏬.
+    let marker = marker.filter(|m| {
+        let mut chars = m.trim().chars();
+        chars.next().is_some_and(|c| MARKERS.contains(&c)) && chars.next().is_none()
+    });
+    let link = link.map(|l| wiki_link_for(&l));
+    let line = compose_task_line(marker.as_deref(), &text, link.as_deref(), due.as_deref());
+    edit_today(&app, move |doc| doc.add_task(&section, &line).map(|_| ()))
+        .await
+        .map_err(CmdError::from)
+}
+
+/// Варианты для поля «связь»: встроенный поиск Obsidian, ранжированный по имени заметки.
+#[tauri::command]
+pub async fn vault_search(app: AppHandle, query: String) -> Result<Vec<SearchHit>, CmdError> {
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = vault_client(&app)?;
+    let files = client.search(&query, 20).await?;
+    Ok(rank_notes(files, &query))
 }
 
 // ---------------------------------------------------------------------------
 // Настройки
 // ---------------------------------------------------------------------------
 
-/// Настройки для UI: таймер + модули (v0.3). Ключи живут в config.toml;
-/// в UI отдаются, чтобы поле можно было отредактировать (ввод закрытый).
+/// Настройки для UI. Ключи живут в config.toml; в UI отдаются, чтобы поле
+/// можно было отредактировать (ключ Obsidian — ввод закрытый).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SettingsDto {
     pub timer: TimerConfig,
     pub autostart: bool,
-    pub db_online: bool,
-    /// Резолвнутый бэкенд реплики (легаси-конфиг с url → postgres).
-    pub db_backend: DbBackend,
-    pub db_url: Option<String>,
+    pub always_on_top: bool,
+    pub hotkey_today: String,
+    pub hotkey_park: String,
+    /// Какой хоткей не зарегистрировался (занят другим приложением или не распознан).
+    pub hotkey_error: Option<String>,
     pub vault_enabled: bool,
     pub vault_api_url: Option<String>,
     pub vault_api_key: Option<String>,
+    pub vault_today_path: String,
     pub vault_active: bool,
+}
+
+pub fn settings_dto(app: &AppHandle) -> SettingsDto {
+    let state = app.state::<AppState>();
+    let config = state.config.lock().expect("конфиг");
+    SettingsDto {
+        timer: config.timer,
+        autostart: config.app.autostart,
+        always_on_top: config.app.always_on_top,
+        hotkey_today: config.hotkeys.today.clone(),
+        hotkey_park: config.hotkeys.park.clone(),
+        hotkey_error: state.hotkey_error.lock().expect("ошибка хоткея").clone(),
+        vault_enabled: config.vault.enabled,
+        vault_api_url: config.vault.api_url.clone(),
+        vault_api_key: config.vault.api_key.clone(),
+        vault_today_path: config.vault.today_path.clone(),
+        vault_active: config.vault.is_active(),
+    }
 }
 
 #[tauri::command]
 pub fn get_settings(app: AppHandle) -> SettingsDto {
-    let state = app.state::<AppState>();
-    let config = state.config.lock().expect("конфиг");
-    let (db_backend, _) = config.db.effective();
-    SettingsDto {
-        timer: config.timer,
-        autostart: config.app.autostart,
-        db_online: state.db_online(),
-        // backend резолвится (легаси-url → postgres), url отдаётся как в конфиге:
-        // поле в UI не должно быть предзаполнено адресом чужого бэкенда при смене.
-        db_backend,
-        db_url: config.db.url.clone(),
-        vault_enabled: config.vault.enabled,
-        vault_api_url: config.vault.api_url.clone(),
-        vault_api_key: config.vault.api_key.clone(),
-        vault_active: config.vault.is_active(),
+    settings_dto(&app)
+}
+
+fn apply_always_on_top(app: &AppHandle, on: bool) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_always_on_top(on);
     }
+}
+
+/// Кнопка 📌 в шапке панели: «поверх остальных окон» сразу и в конфиг.
+#[tauri::command]
+pub fn set_always_on_top(app: AppHandle, on: bool) -> Result<SettingsDto, CmdError> {
+    {
+        let state = app.state::<AppState>();
+        let mut config = state.config.lock().expect("конфиг");
+        config.app.always_on_top = on;
+        config.save().map_err(|e| CmdError::Message {
+            text: format!("не удалось сохранить конфиг: {e}"),
+        })?;
+    }
+    apply_always_on_top(&app, on);
+    Ok(settings_dto(&app))
 }
 
 #[tauri::command]
@@ -619,11 +790,13 @@ pub fn save_settings(
     long_every: u32,
     gap_threshold_min: i64,
     autostart: bool,
-    db_backend: DbBackend,
-    db_url: Option<String>,
+    always_on_top: bool,
+    hotkey_today: String,
+    hotkey_park: String,
     vault_enabled: bool,
     vault_api_url: Option<String>,
     vault_api_key: Option<String>,
+    vault_today_path: String,
 ) -> Result<SettingsDto, CmdError> {
     let state = app.state::<AppState>();
     {
@@ -636,17 +809,35 @@ pub fn save_settings(
             gap_threshold_min: gap_threshold_min.max(1),
         };
         config.app.autostart = autostart;
-        // Модули (v0.3): пустая строка в поле = очистить значение.
-        config.db.backend = Some(db_backend);
-        config.db.url = db_url.filter(|s| !s.trim().is_empty());
+        config.app.always_on_top = always_on_top;
+        // Пустая строка в поле = дефолтная комбинация.
+        config.hotkeys.today = if hotkey_today.trim().is_empty() {
+            crate::config::HotkeysConfig::default().today
+        } else {
+            hotkey_today.trim().to_string()
+        };
+        config.hotkeys.park = if hotkey_park.trim().is_empty() {
+            crate::config::HotkeysConfig::default().park
+        } else {
+            hotkey_park.trim().to_string()
+        };
+        // Obsidian: пустая строка в поле = очистить значение.
         config.vault.enabled = vault_enabled;
         config.vault.api_url = vault_api_url.filter(|s| !s.trim().is_empty());
         config.vault.api_key = vault_api_key.filter(|s| !s.trim().is_empty());
+        config.vault.today_path = if vault_today_path.trim().is_empty() {
+            "☀️ Сегодня.md".into()
+        } else {
+            vault_today_path.trim().to_string()
+        };
         config.save().map_err(|e| CmdError::Message {
             text: format!("не удалось сохранить конфиг: {e}"),
         })?;
         state.timer.lock().expect("таймер").cfg = config.timer;
     }
+    let hotkey_error = crate::register_hotkeys(&app, &state.config.lock().expect("конфиг").hotkeys);
+    *state.hotkey_error.lock().expect("ошибка хоткея") = hotkey_error;
+    apply_always_on_top(&app, always_on_top);
 
     #[cfg(target_os = "macos")]
     {
@@ -658,5 +849,5 @@ pub fn save_settings(
         }
     }
 
-    Ok(get_settings(app))
+    Ok(settings_dto(&app))
 }

@@ -8,7 +8,6 @@ export type BreakAction = "taken" | "skip_to_short" | "skip_to_long" | "skip_pla
 export type ThoughtResolution = "note" | "task_draft" | "dismissed";
 export type SessionStatus = "running" | "paused" | "completed" | "partial" | "void";
 export type SessionSource = "timer" | "manual";
-export type PlanSection = "work" | "personal";
 
 export interface UiPause {
   started_at: string;
@@ -24,11 +23,11 @@ export interface UiSession {
   actual_min: number | null;
   status: SessionStatus;
   category: Category | null;
-  confidential: boolean;
   note: string;
   label: string | null;
   source: SessionSource;
-  plan_task_id: string | null;
+  /// Точная строка задачи в «☀️ Сегодня», если помидорка шла по задаче чеклиста.
+  task_line: string | null;
   pauses: UiPause[];
 }
 
@@ -63,7 +62,6 @@ export type PhaseView =
       planned_min: number;
       elapsed_secs: number;
       paused: boolean;
-      confidential: boolean;
       pauses: UiPause[];
     }
   | { kind: "break"; break_kind: BreakKind; remaining_secs: number; duration_min: number };
@@ -73,33 +71,6 @@ export interface ProposedBreak {
   duration_min: number;
 }
 
-export interface UiPlanTask {
-  id: string;
-  section: PlanSection;
-  title: string;
-  wiki_links: string[];
-  marker: string | null;
-  est_pomodoros: number | null;
-  done: boolean;
-  today_note_done: boolean;
-  from_today_note: boolean;
-  fact_pomodoros: number;
-}
-
-export interface UiPlanMeeting {
-  id: string;
-  title: string;
-  starts_at: string | null;
-  duration_min: number | null;
-  happened: boolean;
-}
-
-export interface UiPlan {
-  day: string;
-  tasks: UiPlanTask[];
-  meetings: UiPlanMeeting[];
-}
-
 export interface Snapshot {
   phase: PhaseView;
   bank_min: number;
@@ -107,7 +78,6 @@ export interface Snapshot {
   day: string;
   day_closed: boolean;
   burned_bank_min: number;
-  plan: UiPlan | null;
   sessions: UiSession[];
   gaps: UiGap[];
   thoughts: UiThought[];
@@ -115,9 +85,77 @@ export interface Snapshot {
   proposed_break: ProposedBreak | null;
 }
 
-/// Бэкенд реплики WAL (v0.3 «Модули»). WAL-файлы — всегда источник истины;
-/// `none` — приложение живёт только на них.
-export type DbBackend = "none" | "sqlite" | "postgres";
+// --- Чеклист «☀️ Сегодня» (v0.4) ------------------------------------------
+
+export type TodayStatus = "online" | "cached" | "not_configured";
+
+export interface JiraLink {
+  key: string;
+  url: string | null;
+}
+
+export interface UiResult {
+  /// Точная строка заметки — ключ для правки.
+  line: string;
+  text: string;
+}
+
+export interface UiTask {
+  /// Точная строка заметки — ключ для правок.
+  line: string;
+  done: boolean;
+  marker: string | null;
+  /// Полный текст без чекбокса и маркера.
+  text: string;
+  /// Короткий заголовок для списка.
+  short: string;
+  links: string[];
+  jira: JiraLink[];
+  due: string | null;
+  overdue: boolean;
+  results: UiResult[];
+  context: string[];
+}
+
+export interface UiSection {
+  /// Заголовок без `## ` — ключ для добавления задачи.
+  header: string;
+  display: string;
+  tasks: UiTask[];
+}
+
+export interface UiTarget {
+  header: string;
+  display: string;
+}
+
+export interface TodayView {
+  status: TodayStatus;
+  day: string;
+  done: number;
+  total: number;
+  /// Хеш текста заметки: не изменился — список можно не перерисовывать.
+  hash: string;
+  sections: UiSection[];
+  targets: UiTarget[];
+}
+
+export interface SearchHit {
+  path: string;
+  title: string;
+  name_match: boolean;
+}
+
+/// Заметка помидорки: снимок таймера и почему результат не попал под задачу.
+export interface NoteOutcome {
+  snap: Snapshot;
+  notice: string | null;
+}
+
+/// Ключ задачи, не меняющийся при постановке галочки: строка без состояния чекбокса.
+export function taskKey(line: string): string {
+  return line.replace(/^(\s*- \[)[ xX]\]/, "$1 ]");
+}
 
 export interface Settings {
   timer: {
@@ -128,40 +166,53 @@ export interface Settings {
     gap_threshold_min: number;
   };
   autostart: boolean;
-  db_online: boolean;
-  db_backend: DbBackend;
-  db_url: string | null;
+  always_on_top: boolean;
+  hotkey_today: string;
+  hotkey_park: string;
+  /// Какой хоткей не зарегистрировался (занят другим приложением или не распознан).
+  hotkey_error: string | null;
   vault_enabled: boolean;
   vault_api_url: string | null;
   vault_api_key: string | null;
+  vault_today_path: string;
   vault_active: boolean;
 }
 
 /// Ошибка команды: структурированный вопрос о разрыве или текст.
 export type CmdError = { kind: "gap_needed"; minutes: number } | { kind: "message"; text: string };
 
+/// Запуск операции: при NeedGap оболочка спросит причину разрыва и повторит вызов.
+export type Run = (fn: (gapReason?: string, asRest?: boolean) => Promise<Snapshot>) => Promise<void>;
+
+/// Что запускает «Начать помидорку»: свободная подпись и/или задача чеклиста
+/// (`taskLine` — точная строка в «☀️ Сегодня»; тогда `label` — короткий заголовок).
+export type PendingStart = { label: string | null; taskLine: string | null; category: Category | null };
+
 export function isCmdError(e: unknown): e is CmdError {
   return typeof e === "object" && e !== null && "kind" in e;
 }
 
+/// Текст ошибки для показа владельцу.
+export function errorText(e: unknown): string {
+  if (isCmdError(e)) return e.kind === "message" ? e.text : "нужна причина разрыва";
+  return String(e);
+}
+
 export const api = {
   getSnapshot: () => invoke<Snapshot>("get_snapshot"),
-  dbStatus: () => invoke<boolean>("db_status"),
   startFocus: (
     label: string | null,
-    confidential: boolean,
     gap_reason: string | null,
     gap_as_rest: boolean,
     category: Category | null,
-    plan_task_id?: string | null,
+    task_line: string | null,
   ) =>
     invoke<Snapshot>("start_focus", {
       label,
-      confidential,
       gapReason: gap_reason,
       gapAsRest: gap_as_rest,
       category,
-      planTaskId: plan_task_id ?? null,
+      taskLine: task_line,
     }),
   pauseFocus: () => invoke<Snapshot>("pause_focus"),
   resumeFocus: (reason: PauseReason) => invoke<Snapshot>("resume_focus", { reason }),
@@ -176,7 +227,8 @@ export const api = {
   parkThought: (text: string) => invoke<Snapshot>("park_thought", { text }),
   resolveThought: (thoughtId: string, resolution: ThoughtResolution) =>
     invoke<Snapshot>("resolve_thought", { thoughtId, resolution }),
-  setNote: (sessionId: string, note: string) => invoke<Snapshot>("set_note", { sessionId, note }),
+  /// Заметка помидорки; если она шла по задаче чеклиста — результат пишется под задачу.
+  setNote: (sessionId: string, note: string) => invoke<NoteOutcome>("set_note", { sessionId, note }),
   setCategory: (sessionId: string, category: Category) => invoke<Snapshot>("set_category", { sessionId, category }),
   addManualSession: (
     startedAt: string,
@@ -186,17 +238,16 @@ export const api = {
     category: Category | null,
   ) => invoke<Snapshot>("add_manual_session", { startedAt, minutes, label, note, category }),
   closeDay: () => invoke<Snapshot>("close_day"),
-  buildPlanFromToday: () => invoke<Snapshot>("build_plan_from_today"),
-  addPlanTask: (section: PlanSection, title: string, estPomodoros: number | null) =>
-    invoke<Snapshot>("add_plan_task", { section, title, estPomodoros }),
-  removePlanTask: (taskId: string) => invoke<Snapshot>("remove_plan_task", { taskId }),
-  editPlanTask: (taskId: string, section: PlanSection | null, estPomodoros: number | null) =>
-    invoke<Snapshot>("edit_plan_task", { taskId, section, estPomodoros }),
-  setPlanTaskDone: (taskId: string, done: boolean) => invoke<Snapshot>("set_plan_task_done", { taskId, done }),
-  addMeeting: (title: string, startsAt: string | null, durationMin: number | null) =>
-    invoke<Snapshot>("add_meeting", { title, startsAt, durationMin }),
-  setMeetingHappened: (meetingId: string, happened: boolean) =>
-    invoke<Snapshot>("set_meeting_happened", { meetingId, happened }),
+  todayLoad: () => invoke<TodayView>("today_load"),
+  /// `done` — целевое состояние галочки.
+  todayToggle: (taskLine: string, done: boolean) => invoke<TodayView>("today_toggle", { taskLine, done }),
+  todayAddResult: (taskLine: string, text: string) => invoke<TodayView>("today_add_result", { taskLine, text }),
+  /// Пустой текст удаляет подстроку результата.
+  todayEditResult: (oldLine: string, text: string) => invoke<TodayView>("today_edit_result", { oldLine, text }),
+  /// Строку задачи по конвенции собирает приложение.
+  todayAddTask: (section: string, marker: string | null, text: string, link: string | null, due: string | null) =>
+    invoke<TodayView>("today_add_task", { section, marker, text, link, due }),
+  vaultSearch: (query: string) => invoke<SearchHit[]>("vault_search", { query }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (s: Settings) =>
     invoke<Settings>("save_settings", {
@@ -206,12 +257,15 @@ export const api = {
       longEvery: s.timer.long_every,
       gapThresholdMin: s.timer.gap_threshold_min,
       autostart: s.autostart,
-      dbBackend: s.db_backend,
-      dbUrl: s.db_url,
+      alwaysOnTop: s.always_on_top,
+      hotkeyToday: s.hotkey_today,
+      hotkeyPark: s.hotkey_park,
       vaultEnabled: s.vault_enabled,
       vaultApiUrl: s.vault_api_url,
       vaultApiKey: s.vault_api_key,
+      vaultTodayPath: s.vault_today_path,
     }),
+  setAlwaysOnTop: (on: boolean) => invoke<Settings>("set_always_on_top", { on }),
 };
 
 // ---------------------------------------------------------------------------
@@ -228,12 +282,30 @@ export function fmtTime(iso: string): string {
   return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 }
 
+/// Длительность по-человечески: `25 мин`, `1 ч`, `1 ч 15 мин`.
+export function fmtDur(min: number): string {
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  if (h === 0) return `${m} мин`;
+  if (m === 0) return `${h} ч`;
+  return `${h} ч ${m} мин`;
+}
+
+/// Число с существительным в верном падеже: `5 минут`, `2 минуты`, `21 минута`.
+export function plural(n: number, forms: [string, string, string]): string {
+  const n10 = n % 10;
+  const n100 = n % 100;
+  const idx =
+    n10 === 1 && n100 !== 11 ? 0 : n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14) ? 1 : 2;
+  return `${n} ${forms[idx]}`;
+}
+
 export const STATUS_LABEL: Record<SessionStatus, string> = {
   running: "идёт",
   paused: "пауза",
   completed: "завершена",
-  partial: "частично",
-  void: "аннулирована",
+  partial: "досрочно",
+  void: "отменена",
 };
 
 export const CATEGORY_LABEL: Record<Category, string> = {
@@ -243,19 +315,14 @@ export const CATEGORY_LABEL: Record<Category, string> = {
 };
 
 export const BREAK_KIND_LABEL: Record<BreakKind, string> = {
-  short: "Короткий перерыв",
+  short: "Перерыв",
   long: "Длинный перерыв",
-  bank: "Отдых из банка",
+  bank: "Перерыв на весь банк",
 };
 
 export function breakIcon(kind: BreakKind): string {
   return kind === "long" ? "☕" : kind === "bank" ? "🛌" : "💬";
 }
-
-export const PLAN_SECTION_LABEL: Record<PlanSection, string> = {
-  work: "работа",
-  personal: "личное",
-};
 
 export const PAUSE_REASON_LABEL: Record<PauseReason, string> = {
   internal: "сам отвлёкся",
