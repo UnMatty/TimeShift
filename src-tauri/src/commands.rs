@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::config::{Config, TimerConfig};
-use crate::timer::{OpError, PhaseView, Snapshot, Timer};
+use crate::timer::{OpError, PhaseView, SessionStatus, Snapshot, Timer};
 use crate::vault::cache;
 use crate::vault::client::{SearchHit, VaultClient, VaultError, rank_notes};
 use crate::vault::today::{
@@ -580,10 +580,11 @@ async fn load_today(app: &AppHandle) -> Result<TodayView, CmdError> {
     Ok(view)
 }
 
-/// Прочитать → изменить → записать; возвращает снимок уже записанной заметки.
-async fn edit_today<F>(app: &AppHandle, edit: F) -> Result<TodayView, TodayEditError>
+/// Прочитать → изменить → записать; возвращает результат правки и снимок уже
+/// записанной заметки.
+async fn edit_today<F, T>(app: &AppHandle, edit: F) -> Result<(TodayView, T), TodayEditError>
 where
-    F: FnOnce(&mut TodayDoc) -> Result<(), EditError>,
+    F: FnOnce(&mut TodayDoc) -> Result<T, EditError>,
 {
     if !vault_is_active(app) {
         return Err(TodayEditError::Inactive);
@@ -598,14 +599,14 @@ where
         .await
         .map_err(TodayEditError::Vault)?;
     let mut doc = TodayDoc::parse(&raw);
-    edit(&mut doc).map_err(TodayEditError::Edit)?;
+    let edited = edit(&mut doc).map_err(TodayEditError::Edit)?;
     client
         .write_note(&path, &doc.text())
         .await
         .map_err(TodayEditError::Vault)?;
     let day = Local::now().date_naive();
     cache::write(day, &doc.text());
-    Ok(doc.view(TodayStatus::Online, day))
+    Ok((doc.view(TodayStatus::Online, day), edited))
 }
 
 /// Текст в одну строку: для поля результата и строки задачи.
@@ -615,6 +616,16 @@ fn single_line(text: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Маркер задачи из интерфейса: в конвенции только ⏫ ▲ ⚡ 🌱 ⏬, чужое не пишем.
+fn task_marker(marker: Option<String>) -> Option<char> {
+    let marker = marker?;
+    let mut chars = marker.trim().chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if MARKERS.contains(&c) => Some(c),
+        _ => None,
+    }
 }
 
 #[tauri::command]
@@ -631,6 +642,7 @@ pub async fn today_toggle(
 ) -> Result<TodayView, CmdError> {
     edit_today(&app, move |doc| doc.set_done(&task_line, done))
         .await
+        .map(|(view, _)| view)
         .map_err(CmdError::from)
 }
 
@@ -648,6 +660,7 @@ pub async fn today_add_result(
     }
     edit_today(&app, move |doc| doc.add_result(&task_line, &text))
         .await
+        .map(|(view, _)| view)
         .map_err(CmdError::from)
 }
 
@@ -661,6 +674,7 @@ pub async fn today_edit_result(
     let text = single_line(&text);
     edit_today(&app, move |doc| doc.edit_result(&old_line, &text))
         .await
+        .map(|(view, _)| view)
         .map_err(CmdError::from)
 }
 
@@ -689,15 +703,60 @@ pub async fn today_add_task(
             text: format!("срок в формате ГГГГ-ММ-ДД, получено «{d}»"),
         });
     }
-    // Чужой маркер не пишем: в конвенции только ⏫ ▲ ⚡ 🌱 ⏬.
-    let marker = marker.filter(|m| {
-        let mut chars = m.trim().chars();
-        chars.next().is_some_and(|c| MARKERS.contains(&c)) && chars.next().is_none()
-    });
+    let marker = task_marker(marker).map(String::from);
     let link = link.map(|l| wiki_link_for(&l));
     let line = compose_task_line(marker.as_deref(), &text, link.as_deref(), due.as_deref());
-    edit_today(&app, move |doc| doc.add_task(&section, &line).map(|_| ()))
+    edit_today(&app, move |doc| doc.add_task(&section, &line))
         .await
+        .map(|(view, _)| view)
+        .map_err(CmdError::from)
+}
+
+/// Правка задачи: маркер и текст при прежней галочке. Помидорки, шедшие по
+/// старой строке, перецепляются на новую.
+#[tauri::command]
+pub async fn today_edit_task(
+    app: AppHandle,
+    task_line: String,
+    marker: Option<String>,
+    text: String,
+) -> Result<TodayView, CmdError> {
+    let text = single_line(&text);
+    if text.is_empty() {
+        return Err(CmdError::Message {
+            text: "пустая задача".into(),
+        });
+    }
+    let marker = task_marker(marker);
+    let old_line = task_line.clone();
+    let (view, new_line) = edit_today(&app, move |doc| doc.edit_task(&task_line, marker, &text))
+        .await
+        .map_err(CmdError::from)?;
+    // Заметка уже записана — сбой журнала правку не отменяет: без события
+    // помидорки просто остались бы на старой строке.
+    run_op(&app, |t| Ok(t.op_rename_task_line(&old_line, &new_line))).ok();
+    Ok(view)
+}
+
+/// Удаление задачи вместе с её подстроками. По задаче не должна идти
+/// помидорка: её отсчёт и заметка остались бы без строки в заметке.
+#[tauri::command]
+pub async fn today_remove_task(app: AppHandle, task_line: String) -> Result<TodayView, CmdError> {
+    let busy = {
+        let state = app.state::<AppState>();
+        let timer = state.timer.lock().expect("таймер");
+        timer.sessions.iter().any(|s| {
+            s.status == SessionStatus::Running && s.task_line.as_deref() == Some(task_line.as_str())
+        })
+    };
+    if busy {
+        return Err(CmdError::Message {
+            text: "по задаче идёт помидорка — сначала завершите или отмените её".into(),
+        });
+    }
+    edit_today(&app, move |doc| doc.remove_task(&task_line))
+        .await
+        .map(|(view, _)| view)
         .map_err(CmdError::from)
 }
 

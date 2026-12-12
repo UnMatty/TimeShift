@@ -749,6 +749,68 @@ fn session_keeps_task_line() {
     );
 }
 
+/// Правка текста задачи: строка-ключ меняется, и помидорки по ней
+/// перецепляются на новую строку — в том числе при восстановлении из журнала.
+#[test]
+fn renamed_task_line_follows_sessions() {
+    let base = ts_at(2026, 12, 10, 12, 7);
+    let old = "- [ ] ▲ Подготовить обзор проекта [[Разработка]]";
+    let new = "- [ ] ⏫ Подготовить обзор проекта и презентацию [[Разработка]]";
+    let mut t = timer();
+    t.current_date = base.date_naive();
+    let events = t
+        .op_start_focus(
+            base,
+            Some("Подготовить обзор проекта".into()),
+            Some(old.into()),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    apply(&mut t, base, events);
+
+    // Строка та же или по ней нет помидорок — события нет.
+    assert!(t.op_rename_task_line(old, old).is_empty());
+    assert!(t.op_rename_task_line("- [ ] другая задача", new).is_empty());
+
+    let events = t.op_rename_task_line(old, new);
+    assert_eq!(events.len(), 1);
+    apply(&mut t, base, events);
+    assert_eq!(t.sessions[0].task_line.as_deref(), Some(new));
+    // Идущая помидорка не пострадала: фаза и подпись на месте.
+    assert!(matches!(t.phase, Phase::Focus(_)));
+    assert_eq!(
+        t.sessions[0].label.as_deref(),
+        Some("Подготовить обзор проекта")
+    );
+
+    // Восстановление из журнала: старт со старой строкой, затем переименование.
+    let records = [
+        SessionStarted {
+            session_id: SID,
+            planned_min: 25,
+            source: SessionSource::Timer,
+            label: Some("Подготовить обзор проекта".into()),
+            today_line: Some(old.into()),
+        }
+        .into(),
+        TaskLineRenamed {
+            old_line: old.into(),
+            new_line: new.into(),
+        }
+        .into(),
+    ];
+    let mut restored = timer();
+    restored.begin_replay();
+    apply_replay(&mut restored, base, records.to_vec());
+    assert_eq!(
+        restored.sessions[0].task_line.as_deref(),
+        Some(new),
+        "после перезапуска помидорка смотрит на новую строку"
+    );
+}
+
 /// Взятый перерыв не предлагается повторно (v0.3.2): после досрочного
 /// прерывания отдыха — снова предложение? Нет: до следующей помидорки — фокус.
 #[test]

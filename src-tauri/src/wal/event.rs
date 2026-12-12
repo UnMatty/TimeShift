@@ -194,6 +194,14 @@ pub struct DayClosed {
     pub banked_min_at_close: i64,
 }
 
+/// Строку задачи в «☀️ Сегодня» переименовали правкой текста: помидорки,
+/// привязанные к старой строке, продолжаются по новой.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskLineRenamed {
+    pub old_line: String,
+    pub new_line: String,
+}
+
 /// Все события журнала. `#[non_exhaustive]`: новые варианты добавляются в конец,
 /// читатели старых версий не должны матчиться exhaustively.
 #[non_exhaustive]
@@ -214,6 +222,7 @@ pub enum Event {
     BreakEvent(BreakEvent),
     ManualSessionAdded(ManualSessionAdded),
     DayClosed(DayClosed),
+    TaskLineRenamed(TaskLineRenamed),
 }
 
 /// Запись журнала. `Event` разворачивается в ключи `type`/`payload` верхнего уровня.
@@ -262,6 +271,7 @@ impl_from_event!(
     BreakEvent,
     ManualSessionAdded,
     DayClosed,
+    TaskLineRenamed,
 );
 
 impl From<PauseReasonEvent> for Event {

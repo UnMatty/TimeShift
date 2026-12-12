@@ -1,9 +1,10 @@
 // Вкладка «☀️ Сегодня» (v0.4): чеклист дня из заметки хранилища — единственного
 // источника правды. Галочка, результат и новая задача сразу пишутся в заметку
 // (Rust: прочитал → изменил → записал), список обновляется ответом команды.
+// Строку задачи можно править и удалить, не открывая Obsidian.
 import { useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, fmtClock, taskKey } from "./api";
+import { api, fmtClock, plural, taskKey } from "./api";
 import type { PendingStart, SearchHit, Snapshot, TodayView, UiTask } from "./api";
 
 const MARKERS: [string | null, string][] = [
@@ -64,6 +65,9 @@ export function TodayTab({
   const [formOpen, setFormOpen] = useState(draft !== null);
   // Только что отмеченная задача остаётся на месте, пока открыто поле результата.
   const [held, setHeld] = useState<{ key: string; pos: number } | null>(null);
+  // Задача, чья строка открыта на правку (ключ строки). Редактор один: правка
+  // другой задачи закрывает предыдущую.
+  const [editing, setEditing] = useState<string | null>(null);
   useEffect(() => {
     if (draft) setFormOpen(true);
   }, [draft]);
@@ -172,6 +176,9 @@ export function TodayTab({
                     pendingSession={pending.get(key) ?? null}
                     heldHere={held?.key === key}
                     onHeld={setHeld}
+                    editing={editing === key}
+                    onEdit={() => setEditing(key)}
+                    onEditDone={() => setEditing(null)}
                     notePrompt={notePrompt?.key === key ? notePrompt : null}
                     onNotePromptDone={onNotePromptDone}
                   />
@@ -217,6 +224,9 @@ function TaskRow({
   pendingSession,
   heldHere,
   onHeld,
+  editing,
+  onEdit,
+  onEditDone,
   notePrompt,
   onNotePromptDone,
 }: {
@@ -236,12 +246,18 @@ function TaskRow({
   pendingSession: string | null;
   heldHere: boolean;
   onHeld: (h: { key: string; pos: number } | null) => void;
+  /// Строка задачи открыта на правку.
+  editing: boolean;
+  onEdit: () => void;
+  onEditDone: () => void;
   notePrompt: { key: string; sessionId: string } | null;
   onNotePromptDone: () => void;
 }) {
   const key = taskKey(task.line);
   const [expanded, setExpanded] = useState(false);
   const [field, setField] = useState<FieldMode | null>(null);
+  // Удаление — в два шага: первый клик по × открывает вопрос под строкой.
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   // Пока сохраняется результат, поле не закрывается по blur.
   const saving = useRef(false);
@@ -294,8 +310,26 @@ function TaskRow({
     }
   };
 
+  const openEditor = () => {
+    closeField();
+    setExpanded(false);
+    setConfirmDelete(false);
+    onEdit();
+  };
+
+  const remove = async () => {
+    const ok = await mutate(() => api.todayRemoveTask(task.line));
+    // Не вышло (хранилище недоступно, по задаче идёт помидорка) — причина уже
+    // показана; вопрос убираем, чтобы не висел.
+    setConfirmDelete(false);
+    if (ok && heldHere) onHeld(null);
+  };
+
+  const startBtn = running ? "live" : !task.done && !readOnly && canStart ? "start" : null;
+  const resultsWord = plural(task.results.length, ["запись результата", "записи результата", "записей результата"]);
+
   return (
-    <div ref={rootRef} className={`task ${task.done ? "done" : ""}`}>
+    <div ref={rootRef} className={`task ${task.done ? "done" : ""} ${editing || confirmDelete ? "busy" : ""}`}>
       <div className="task-line">
         <input
           type="checkbox"
@@ -307,117 +341,276 @@ function TaskRow({
         <button className="task-title" onClick={() => setExpanded(!expanded)} title="полный текст">
           {task.short}
         </button>
-        {running ? (
-          <button
-            className={running.paused ? "row-btn live paused" : "row-btn live"}
-            title="Помидорка по задаче идёт — открыть таймер"
-            onClick={onOpenTimer}
-          >
-            🍅 {fmtClock(running.remaining)}
-          </button>
-        ) : (
-          !task.done &&
-          !readOnly &&
-          canStart && (
-            <button
-              className="row-btn"
-              title="помидорка по задаче"
-              onClick={() => startFocus(focusForTask(task, sectionHeader))}
-            >
-              ▶
-            </button>
-          )
+        {(startBtn || !readOnly) && (
+          <span className="task-actions">
+            {!readOnly && (
+              <span className="task-tools">
+                <button className="row-btn" title="править задачу" onClick={openEditor}>
+                  ✎
+                </button>
+                <button
+                  className="row-btn"
+                  title={
+                    running
+                      ? "По задаче идёт помидорка — сначала завершите или отмените её"
+                      : "удалить задачу"
+                  }
+                  disabled={!!running}
+                  onClick={() => {
+                    closeField();
+                    setConfirmDelete(true);
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            )}
+            {startBtn === "live" && running && (
+              <button
+                className={running.paused ? "row-btn live paused" : "row-btn live"}
+                title="Помидорка по задаче идёт — открыть таймер"
+                onClick={onOpenTimer}
+              >
+                🍅 {fmtClock(running.remaining)}
+              </button>
+            )}
+            {startBtn === "start" && (
+              <button
+                className="row-btn"
+                title="помидорка по задаче"
+                onClick={() => startFocus(focusForTask(task, sectionHeader))}
+              >
+                ▶
+              </button>
+            )}
+          </span>
         )}
       </div>
-      {(task.jira.length > 0 || task.due || task.links.length > 0) && (
-        <div className="task-badges">
-          {task.jira.map((j) =>
-            j.url ? (
+
+      {editing && <EditTaskForm task={task} mutate={mutate} onDone={onEditDone} />}
+
+      {!editing && (
+        <>
+          {(task.jira.length > 0 || task.due || task.links.length > 0) && (
+            <div className="task-badges">
+              {task.jira.map((j) =>
+                j.url ? (
+                  <button
+                    key={j.key}
+                    className="badge link"
+                    title={j.url}
+                    onClick={() => void openUrl(j.url ?? "").catch(() => undefined)}
+                  >
+                    {j.key}
+                  </button>
+                ) : (
+                  <span key={j.key} className="badge">
+                    {j.key}
+                  </span>
+                ),
+              )}
+              {task.due && (
+                <span className={task.overdue ? "badge warn" : "badge"} title="срок">
+                  {task.overdue ? "⚠ " : ""}до {fmtDue(task.due)}
+                </span>
+              )}
+              {task.links.slice(0, 2).map((l) => (
+                <span key={l} className="badge dim">
+                  {l}
+                </span>
+              ))}
+              {task.links.length > 2 && <span className="badge dim">+{task.links.length - 2}</span>}
+            </div>
+          )}
+
+          {task.results.map((r) => (
+            <div key={r.line} className="result">
+              <span className="result-mark">📝</span>
               <button
-                key={j.key}
-                className="badge link"
-                title={j.url}
-                onClick={() => void openUrl(j.url ?? "").catch(() => undefined)}
+                className="result-text"
+                title="править результат"
+                disabled={readOnly}
+                onClick={() => setField({ kind: "edit", line: r.line, initial: r.text })}
               >
-                {j.key}
+                {r.text}
               </button>
-            ) : (
-              <span key={j.key} className="badge">
-                {j.key}
-              </span>
-            ),
-          )}
-          {task.due && (
-            <span className={task.overdue ? "badge warn" : "badge"} title="срок">
-              {task.overdue ? "⚠ " : ""}до {fmtDue(task.due)}
-            </span>
-          )}
-          {task.links.slice(0, 2).map((l) => (
-            <span key={l} className="badge dim">
-              {l}
-            </span>
+              {!readOnly && (
+                <button
+                  className="row-btn x"
+                  title="удалить результат"
+                  onClick={() => void mutate(() => api.todayEditResult(r.line, ""))}
+                >
+                  ×
+                </button>
+              )}
+            </div>
           ))}
-          {task.links.length > 2 && <span className="badge dim">+{task.links.length - 2}</span>}
-        </div>
-      )}
 
-      {task.results.map((r) => (
-        <div key={r.line} className="result">
-          <span className="result-mark">📝</span>
-          <button
-            className="result-text"
-            title="править результат"
-            disabled={readOnly}
-            onClick={() => setField({ kind: "edit", line: r.line, initial: r.text })}
-          >
-            {r.text}
-          </button>
-          {!readOnly && (
-            <button
-              className="row-btn x"
-              title="удалить результат"
-              onClick={() => void mutate(() => api.todayEditResult(r.line, ""))}
-            >
-              ×
-            </button>
+          {!confirmDelete && (
+            <>
+              {!task.done && pendingSession && !field && (
+                <button className="note-chip" onClick={() => setField({ kind: "session", sessionId: pendingSession })}>
+                  📝 что сделано за помидорку?
+                </button>
+              )}
+
+              {field && (
+                <ResultField
+                  // Другой режим или другая подстрока — новое поле без чужого черновика.
+                  key={field.kind === "edit" ? `edit:${field.line}` : field.kind}
+                  blurTimer={blurTimer}
+                  initial={field.kind === "edit" ? field.initial : ""}
+                  placeholder={field.kind === "session" ? "что сделано за помидорку" : "что получилось"}
+                  onClose={closeField}
+                  onSave={save}
+                />
+              )}
+
+              {expanded && (
+                <div className="task-full">
+                  <p>{task.text}</p>
+                  {task.context.map((c, i) => (
+                    <p key={i} className="muted small">
+                      {c}
+                    </p>
+                  ))}
+                  {!readOnly && !field && (
+                    <button className="small-btn" onClick={() => setField({ kind: "add" })}>
+                      ＋ результат
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
           )}
-        </div>
-      ))}
-
-      {!task.done && pendingSession && !field && (
-        <button className="note-chip" onClick={() => setField({ kind: "session", sessionId: pendingSession })}>
-          📝 что сделано за помидорку?
-        </button>
+        </>
       )}
 
-      {field && (
-        <ResultField
-          // Другой режим или другая подстрока — новое поле без чужого черновика.
-          key={field.kind === "edit" ? `edit:${field.line}` : field.kind}
-          blurTimer={blurTimer}
-          initial={field.kind === "edit" ? field.initial : ""}
-          placeholder={field.kind === "session" ? "что сделано за помидорку" : "что получилось"}
-          onClose={closeField}
-          onSave={save}
-        />
-      )}
-
-      {expanded && (
-        <div className="task-full">
-          <p>{task.text}</p>
-          {task.context.map((c, i) => (
-            <p key={i} className="muted small">
-              {c}
-            </p>
-          ))}
-          {!readOnly && !field && (
-            <button className="small-btn" onClick={() => setField({ kind: "add" })}>
-              ＋ результат
-            </button>
+      {confirmDelete && (
+        <div className="ask">
+          <span>Удалить задачу?</span>
+          {task.results.length > 0 && (
+            <p className="muted small">Вместе с ней из заметки уйдут {resultsWord}.</p>
           )}
+          <div className="row">
+            <button className="danger" onClick={() => void remove()}>
+              Удалить
+            </button>
+            <button onClick={() => setConfirmDelete(false)}>Отмена</button>
+          </div>
         </div>
       )}
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Правка строки задачи
+// ---------------------------------------------------------------------------
+
+/// В поле — тот же текст, что стоит в строке заметки: разобрать строку на
+/// «текст / связь / срок» без потерь нельзя (срок в середине фразы, связи с
+/// падежными алиасами), поэтому правится она как есть; маркер — чипами.
+/// Enter — сохранить, Esc — отмена.
+function EditTaskForm({
+  task,
+  mutate,
+  onDone,
+}: {
+  task: UiTask;
+  mutate: Mutate;
+  /// Форма закрыта: сохранена или отменена.
+  onDone: () => void;
+}) {
+  const [text, setText] = useState(task.text);
+  const [marker, setMarker] = useState<string | null>(task.marker);
+  // Повторный клик по «Сохранить» не шлёт вторую правку.
+  const saving = useRef(false);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const root = useRef<HTMLElement>(null);
+  // Маркер не из этого списка (⚡, 🌱) остаётся выбранным, пока его не сменят.
+  const extra = MARKERS.some(([m]) => m === task.marker) ? null : task.marker;
+  const options: [string | null, string][] = extra
+    ? [...MARKERS, [extra, "маркер из заметки"]]
+    : MARKERS;
+
+  // Высота поля — по тексту: длинная строка видна целиком, а не прокручивается.
+  const fit = () => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+  };
+
+  useEffect(() => {
+    // Курсор — в конец: дописать уточнение приходится чаще, чем набирать заново.
+    const el = field.current;
+    el?.focus();
+    el?.setSelectionRange(el.value.length, el.value.length);
+    fit();
+    // Форма целиком в поле зрения, даже у нижнего края панели.
+    const frame = requestAnimationFrame(() => root.current?.scrollIntoView({ block: "nearest" }));
+    // Реагируем только на появление формы.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const trimmed = text.trim();
+  const canSave = trimmed.length > 0 && (trimmed !== task.text || marker !== task.marker);
+
+  const save = async () => {
+    if (!canSave || saving.current) return;
+    saving.current = true;
+    const ok = await mutate(() => api.todayEditTask(task.line, marker, text));
+    // Не записалось (хранилище недоступно, строку изменили в Obsidian) — форма
+    // остаётся с набранным текстом, причина уже показана.
+    if (ok) onDone();
+    saving.current = false;
+  };
+
+  return (
+    <section ref={root} className="task-edit">
+      <div className="chips">
+        {options.map(([m, title]) => (
+          <button
+            key={title}
+            type="button"
+            className={marker === m ? "chip active" : "chip"}
+            title={title}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setMarker(m)}
+          >
+            {m ?? "—"}
+          </button>
+        ))}
+      </div>
+      <textarea
+        ref={field}
+        rows={2}
+        placeholder="текст задачи"
+        value={text}
+        onChange={(e) => {
+          setText(e.currentTarget.value);
+          fit();
+        }}
+        onKeyDown={(e) => {
+          // Строка задачи в заметке одна: Enter сохраняет, Shift+Enter — перенос.
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            void save();
+          }
+          if (e.key === "Escape") onDone();
+        }}
+      />
+      <div className="row">
+        <button className="primary" disabled={!canSave} onMouseDown={(e) => e.preventDefault()} onClick={() => void save()}>
+          Сохранить
+        </button>
+        <button onMouseDown={(e) => e.preventDefault()} onClick={onDone}>
+          Отмена
+        </button>
+      </div>
+    </section>
   );
 }
 

@@ -289,6 +289,60 @@ impl TodayDoc {
         Ok(())
     }
 
+    /// Правка задачи: новый маркер и текст при прежних галочке и отступе;
+    /// подстроки задачи не трогаются. Возвращает точную строку, в которую
+    /// превратилась задача, — по ней помидорки перецепляются на новую строку.
+    pub fn edit_task(
+        &mut self,
+        line: &str,
+        marker: Option<char>,
+        text: &str,
+    ) -> Result<String, EditError> {
+        let idx = self.find_line(line).ok_or(EditError::LineNotFound)?;
+        let original = self.lines[idx].trim_end();
+        let (done, _, _) = parse_task_line(original.trim_start()).ok_or(EditError::LineNotFound)?;
+        let indent = &original[..indent_of(original)];
+        let updated = format!(
+            "{indent}- [{}] {}{text}{eol}",
+            if done { 'x' } else { ' ' },
+            marker.map(|m| format!("{m} ")).unwrap_or_default(),
+            eol = self.eol,
+        );
+        self.lines[idx] = updated;
+        Ok(self.lines[idx].trim_end().to_string())
+    }
+
+    /// Удалить задачу вместе с её блоком — подстроками результата и контекста:
+    /// оставь их в заметке, они пристроились бы к предыдущей задаче. Соседние
+    /// строки и пустые строки-разделители остаются; из двух пустых строк подряд,
+    /// образовавшихся на месте блока, остаётся одна.
+    pub fn remove_task(&mut self, line: &str) -> Result<(), EditError> {
+        let idx = self.find_line(line).ok_or(EditError::LineNotFound)?;
+        parse_task_line(self.lines[idx].trim_start()).ok_or(EditError::LineNotFound)?;
+        // Конец блока — как в `structure`: за задачей идут сдвинутые строки без
+        // чекбокса, пусть и после пустых строк; задача с любым отступом или
+        // строка верхнего уровня — уже чужие.
+        let mut end = idx + 1;
+        for k in idx + 1..self.lines.len() {
+            let l = self.lines[k].trim_end();
+            if l.is_empty() {
+                continue;
+            }
+            if !l.starts_with(char::is_whitespace) || parse_task_line(l.trim_start()).is_some() {
+                break;
+            }
+            end = k + 1;
+        }
+        self.lines.drain(idx..end);
+        if idx > 0
+            && self.lines.get(idx).is_some_and(|l| l.trim().is_empty())
+            && self.lines[idx - 1].trim().is_empty()
+        {
+            self.lines.remove(idx);
+        }
+        Ok(())
+    }
+
     /// Дописать результат под задачу: после её подстрок, перед следующей
     /// строкей верхнего уровня. Многострочный текст — по подстроке на строку.
     pub fn add_result(&mut self, task_line: &str, text: &str) -> Result<(), EditError> {
@@ -1175,6 +1229,166 @@ mod tests {
     }
 
     #[test]
+    fn edit_task_keeps_checkbox_and_leaves_sublines_alone() {
+        let mut doc = TodayDoc::parse(SAMPLE);
+        // Открытая задача: новый маркер и текст.
+        let line = doc
+            .edit_task(KRAN, Some('▲'), "Починить кран на кухне")
+            .unwrap();
+        assert_eq!(line, "- [ ] ▲ Починить кран на кухне");
+        // Закрытая: галочка при правке сохраняется, результат и контекст — под ней.
+        let line = doc.edit_task(LESSON, None, "Записать аудиоурок").unwrap();
+        assert_eq!(line, "- [x] Записать аудиоурок");
+        assert_eq!(
+            around(&doc, "Записать аудиоурок", 0, 2),
+            vec![
+                "- [x] Записать аудиоурок",
+                "  - 📝 записали урок 12",
+                "  контекст: микрофон занят"
+            ]
+        );
+        assert_eq!(
+            doc.view(TodayStatus::Online, DAY).done,
+            3,
+            "галочки не изменились"
+        );
+
+        // Правка обратно — заметка байт-в-байт прежняя.
+        doc.edit_task(
+            "- [ ] ▲ Починить кран на кухне",
+            Some('⏫'),
+            "Починить кран на даче [[Дом и быт]] (горит с 2026-09-28)",
+        )
+        .unwrap();
+        doc.edit_task(
+            "- [x] Записать аудиоурок",
+            Some('▲'),
+            "Записать аудиоурок — сценарий, запись, обложка [[Канал]]",
+        )
+        .unwrap();
+        assert_eq!(doc.text(), SAMPLE);
+
+        // Отступ вложенной задачи сохраняется.
+        let mut nested = TodayDoc::parse("## Список\n- [ ] родитель\n  - [ ] подзадача\n");
+        let line = nested
+            .edit_task("  - [ ] подзадача", Some('⏫'), "новый текст")
+            .unwrap();
+        assert_eq!(line, "  - [ ] ⏫ новый текст");
+        assert_eq!(
+            nested.text(),
+            "## Список\n- [ ] родитель\n  - [ ] ⏫ новый текст\n"
+        );
+
+        // CRLF: правленая строка получает тот же перевод строки.
+        let mut crlf = TodayDoc::parse(&SAMPLE.replace('\n', "\r\n"));
+        let line = crlf.edit_task(KRAN, None, "текст").unwrap();
+        assert_eq!(line, "- [ ] текст");
+        assert!(
+            !crlf.text().replace("\r\n", "").contains('\n'),
+            "голых LF не появилось"
+        );
+    }
+
+    #[test]
+    fn remove_task_takes_its_block_and_leaves_neighbours() {
+        // Результаты уходят вместе с задачей, строки вокруг — на месте.
+        let mut doc = TodayDoc::parse(SAMPLE);
+        doc.remove_task(QUESTIONS).unwrap();
+        assert_eq!(
+            around(&doc, "DEMO-42079", 0, 2),
+            vec![
+                "- [ ] ▲ Согласовать с заказчиком [DEMO-42079](https://jira.example/browse/DEMO-42079) «Новый отчёт» — задача в тестировании [[Процессы/Разработка|Разработка]]",
+                "- просто пункт без чекбокса",
+                ""
+            ]
+        );
+        assert!(!doc.text().contains("Ответить на вопросы"));
+        assert!(!doc.text().contains("подтвердила срок"));
+        let view = doc.view(TodayStatus::Online, DAY);
+        assert_eq!((view.done, view.total), (2, 6));
+
+        // Результат и контекст под задачей — тоже её блок; пустая строка перед
+        // следующей секцией остаётся.
+        let mut doc = TodayDoc::parse(SAMPLE);
+        doc.remove_task(LESSON).unwrap();
+        assert_eq!(
+            around(&doc, "Выпустить видеоролик", 0, 2),
+            vec![
+                "- [ ] ▲ Выпустить видеоролик [[Заметки/Проекты/Канал|Канал]] (до 2026-10-25, истёк — решить и сделать)",
+                "",
+                "## Рабочие ⏫/▲ из [[Задачи/Бэклог|Бэклог]]"
+            ]
+        );
+
+        // У задачи без подстрок уходит только её строка.
+        let mut doc = TodayDoc::parse(SAMPLE);
+        doc.remove_task(KRAN).unwrap();
+        assert_eq!(doc.text(), SAMPLE.replacen(&format!("{KRAN}\n"), "", 1));
+    }
+
+    #[test]
+    fn remove_task_undoes_add_task() {
+        let mut doc = TodayDoc::parse(SAMPLE);
+        let added = doc
+            .add_task(WORK, "- [ ] TimeShift: проверка добавления задачи")
+            .unwrap();
+        assert_ne!(doc.text(), SAMPLE);
+        doc.remove_task(&added).unwrap();
+        assert_eq!(doc.text(), SAMPLE, "добавили и удалили — заметка прежняя");
+
+        // Секция с заготовкой «- » после этого остаётся без заготовки: новая
+        // строка встала на её место.
+        let mut doc = TodayDoc::parse(SAMPLE);
+        let added = doc.add_task("Быт", "- [ ] Купить лампочку").unwrap();
+        doc.remove_task(&added).unwrap();
+        assert_eq!(doc.text(), SAMPLE.replace("## Быт\n- \n", "## Быт\n"));
+    }
+
+    #[test]
+    fn remove_task_in_a_loose_list_keeps_single_blank_lines() {
+        const LOOSE: &str = "## Список\n- [ ] первая\n\n- [x] вторая\n  - 📝 итог\n\n- [ ] третья\n\n## Дальше\n- [ ] четвёртая\n";
+        // В середине списка: блок с результатом и одна из двух пустых строк.
+        let mut doc = TodayDoc::parse(LOOSE);
+        doc.remove_task("- [x] вторая").unwrap();
+        assert_eq!(
+            doc.text(),
+            "## Список\n- [ ] первая\n\n- [ ] третья\n\n## Дальше\n- [ ] четвёртая\n"
+        );
+        // Последняя в секции: пустая строка перед заголовком остаётся.
+        doc.remove_task("- [ ] третья").unwrap();
+        assert_eq!(
+            doc.text(),
+            "## Список\n- [ ] первая\n\n## Дальше\n- [ ] четвёртая\n"
+        );
+        // Последняя в заметке: завершающий перевод строки остаётся.
+        doc.remove_task("- [ ] четвёртая").unwrap();
+        assert_eq!(doc.text(), "## Список\n- [ ] первая\n\n## Дальше\n");
+        // Первая в секции: заголовок не прилипает к следующей задаче.
+        let mut doc = TodayDoc::parse(LOOSE);
+        doc.remove_task("- [ ] первая").unwrap();
+        assert_eq!(
+            doc.text(),
+            "## Список\n\n- [x] вторая\n  - 📝 итог\n\n- [ ] третья\n\n## Дальше\n- [ ] четвёртая\n"
+        );
+
+        // Подстрока после пустой строки — как в `structure`, тоже блок задачи.
+        let mut doc = TodayDoc::parse("- [ ] первая\n\n  - 📝 итог\n- [ ] вторая\n");
+        doc.remove_task("- [ ] первая").unwrap();
+        assert_eq!(doc.text(), "- [ ] вторая\n");
+
+        // Вложенная задача — отдельная задача: остаётся, когда удаляют родителя.
+        let mut doc =
+            TodayDoc::parse("- [ ] родитель\n  - [ ] подзадача\n    - 📝 итог\n- [ ] хвост\n");
+        doc.remove_task("- [ ] родитель").unwrap();
+        assert_eq!(
+            doc.text(),
+            "  - [ ] подзадача\n    - 📝 итог\n- [ ] хвост\n"
+        );
+        doc.remove_task("  - [ ] подзадача").unwrap();
+        assert_eq!(doc.text(), "- [ ] хвост\n");
+    }
+
+    #[test]
     fn edits_reject_lines_that_are_not_tasks_or_results() {
         let mut doc = TodayDoc::parse(SAMPLE);
         assert_eq!(doc.set_done("## Быт", true), Err(EditError::LineNotFound));
@@ -1199,6 +1413,16 @@ mod tests {
         assert_eq!(
             doc.replace_results("нет такой", &[], "текст"),
             Err(EditError::LineNotFound)
+        );
+        assert_eq!(
+            doc.edit_task("## Быт", None, "текст"),
+            Err(EditError::LineNotFound)
+        );
+        assert_eq!(doc.remove_task("## Быт"), Err(EditError::LineNotFound));
+        assert_eq!(
+            doc.remove_task("  - 📝 записали урок 12"),
+            Err(EditError::LineNotFound),
+            "подстрока — не задача"
         );
         assert_eq!(doc.text(), SAMPLE, "неудачные правки заметку не трогают");
     }
@@ -1392,6 +1616,11 @@ mod tests {
         assert!(
             doc.text()
                 .contains("- [x] ⏫ Починить кран на даче [[Дом и быт]] (горит с 2026-09-28)\r\n")
+        );
+        doc.remove_task(QUESTIONS).unwrap();
+        assert!(
+            !doc.text().replace("\r\n", "").contains('\n'),
+            "после удаления — тоже без голых LF"
         );
     }
 

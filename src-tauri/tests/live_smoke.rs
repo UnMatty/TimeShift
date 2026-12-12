@@ -15,6 +15,7 @@ use timeshift_lib::vault::today::{EditError, TodayDoc, TodayStatus};
 
 const SMOKE_RESULT: &str = "проверка записи TimeShift — строка будет удалена";
 const SMOKE_TASK: &str = "- [ ] TimeShift: проверка добавления задачи";
+const SMOKE_EDIT: &str = "TimeShift: проверка правки задачи";
 
 type StepResult = Result<(), String>;
 
@@ -151,8 +152,36 @@ async fn steps(client: &VaultClient, path: &str, original: &str) -> StepResult {
     )?;
     println!("результат: дописан и удалён, текст совпадает с исходным");
 
-    // 4. Новая задача: в конец первой секции; проверка секции, затем заметка
-    //    возвращается к исходному тексту целиком (удаления в приложении нет).
+    // 4. Правка задачи: новый маркер и текст при прежней галочке; правка
+    //    обратно возвращает исходный текст байт-в-байт.
+    let edited_line = format!(
+        "- [{}] ⏫ {SMOKE_EDIT}",
+        if target.done { "x" } else { " " }
+    );
+    let after_edit = apply(client, path, |doc| {
+        doc.edit_task(&target_line, Some('⏫'), SMOKE_EDIT)
+            .map(|_| ())
+    })
+    .await?;
+    require(
+        after_edit.contains(&edited_line) && !after_edit.contains(&target_line),
+        "правка задачи не изменила строку",
+    )?;
+    let (marker, text) = (target.marker, target.text.clone());
+    let after_revert = apply(client, path, move |doc| {
+        doc.edit_task(&edited_line, marker, &text).map(|_| ())
+    })
+    .await?;
+    require(
+        after_revert == original,
+        "правка задачи туда-обратно изменила заметку",
+    )?;
+    println!("правка задачи: изменена и возвращена, текст совпадает с исходным");
+
+    // 5. Новая задача: в конец первой секции; проверка секции, затем задача
+    //    удаляется тем же путём, что удаляет приложение. Ожидание — те же две
+    //    правки в памяти: живой шаг проверяет запись и чтение, а логику правок
+    //    проверяют юнит-тесты.
     let section = structure
         .sections
         .iter()
@@ -180,7 +209,27 @@ async fn steps(client: &VaultClient, path: &str, original: &str) -> StepResult {
         added_section == expected_index,
         "новая задача попала не в ту секцию",
     )?;
-    println!("задача: добавлена в секцию «{header}»");
+    let expected = {
+        let mut doc = TodayDoc::parse(original);
+        doc.add_task(&header, SMOKE_TASK)
+            .map_err(|e| format!("add_task в памяти: {e}"))?;
+        doc.remove_task(SMOKE_TASK)
+            .map_err(|e| format!("remove_task в памяти: {e}"))?;
+        doc.text()
+    };
+    let after_delete = apply(client, path, |doc| doc.remove_task(SMOKE_TASK)).await?;
+    require(
+        after_delete == expected,
+        "после удаления новой задачи заметка отличается от ожидаемой",
+    )?;
+    println!(
+        "задача: добавлена в секцию «{header}» и удалена{}",
+        if expected == original {
+            ", текст совпадает с исходным"
+        } else {
+            ""
+        }
+    );
 
     Ok(())
 }

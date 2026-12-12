@@ -625,6 +625,28 @@ impl Timer {
         ])
     }
 
+    /// Строку задачи в «☀️ Сегодня» переименовали правкой текста: помидорки,
+    /// привязанные к старой строке, перецепляются на новую — иначе идущий
+    /// отсчёт и поле «что сделано» отвязались бы от задачи. Строка та же или
+    /// помидорок по ней нет — события нет.
+    pub fn op_rename_task_line(&self, old_line: &str, new_line: &str) -> Vec<Event> {
+        if old_line == new_line
+            || !self
+                .sessions
+                .iter()
+                .any(|s| s.task_line.as_deref() == Some(old_line))
+        {
+            return Vec::new();
+        }
+        vec![
+            TaskLineRenamed {
+                old_line: old_line.to_string(),
+                new_line: new_line.to_string(),
+            }
+            .into(),
+        ]
+    }
+
     // -----------------------------------------------------------------------
     // fold — единственный мутатор состояния
     // -----------------------------------------------------------------------
@@ -858,6 +880,13 @@ impl Timer {
                 self.day_closed = true;
                 self.burned_bank_min = e.burned_min;
                 let _ = e;
+            }
+            E::TaskLineRenamed(e) => {
+                for s in &mut self.sessions {
+                    if s.task_line.as_deref() == Some(e.old_line.as_str()) {
+                        s.task_line = Some(e.new_line.clone());
+                    }
+                }
             }
         }
         if ts.date_naive() > self.current_date {

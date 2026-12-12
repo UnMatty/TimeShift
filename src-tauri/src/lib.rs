@@ -126,6 +126,8 @@ pub fn run() {
             commands::today_add_result,
             commands::today_edit_result,
             commands::today_add_task,
+            commands::today_edit_task,
+            commands::today_remove_task,
             commands::vault_search,
             commands::get_settings,
             commands::save_settings,

@@ -148,13 +148,18 @@ fn roundtrip_all_event_variants() {
             banked_min_at_close: 10,
         }
         .into(),
+        TaskLineRenamed {
+            old_line: "- [ ] ▲ задача".into(),
+            new_line: "- [ ] ⏫ задача правленая".into(),
+        }
+        .into(),
     ];
 
     for event in &events {
         wal.append(event.clone()).expect("append");
     }
     let playback = read_all(wal.dir()).expect("read_all");
-    assert_eq!(playback.events.len(), 14);
+    assert_eq!(playback.events.len(), 15);
     assert_eq!(playback.skipped_lines, 0);
     assert_eq!(playback.skipped_files, 0);
     for (original, played) in events.iter().zip(playback.events.iter()) {

@@ -545,6 +545,73 @@ button.badge.link {
   text-decoration-color: rgba(154, 160, 168, 0.6);
 }
 
+/* Действия строки — правка и удаление. Видны при наведении, места в строке не
+   занимают: лежат поверх конца заголовка, слева от ▶ (а если его нет — у
+   правого края строки). */
+.task-actions {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.task-tools {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  display: flex;
+  padding-left: 22px;
+  /* Плотная подложка — ровно с кнопок; растворяется только полоса слева от них. */
+  background: linear-gradient(to right, transparent, var(--card) 22px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.task:hover .task-tools,
+.task-tools:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* В строке открыт редактор или вопрос об удалении — действий не видно,
+   а закрытая задача не блёкнет, пока её правят. */
+.task.busy .task-tools {
+  display: none;
+}
+
+.task.done.busy {
+  opacity: 1;
+}
+
+/* Вопрос об удалении — на уровне подстрок задачи. */
+.task .ask {
+  margin: 4px 4px 2px 23px;
+}
+
+/* Правка задачи: чипы маркера и поле с текстом строки. */
+.task-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 4px 4px 23px;
+  padding: 8px;
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.task-edit textarea {
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 8px;
+  resize: none;
+  overflow: hidden;
+}
+
+.task-edit .row {
+  margin-top: 0;
+}
+
 .task-badges {
   display: flex;
   flex-wrap: wrap;

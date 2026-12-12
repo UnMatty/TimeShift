@@ -247,6 +247,11 @@ export const api = {
   /// Строку задачи по конвенции собирает приложение.
   todayAddTask: (section: string, marker: string | null, text: string, link: string | null, due: string | null) =>
     invoke<TodayView>("today_add_task", { section, marker, text, link, due }),
+  /// Правка текста задачи: маркер и текст при прежней галочке.
+  todayEditTask: (taskLine: string, marker: string | null, text: string) =>
+    invoke<TodayView>("today_edit_task", { taskLine, marker, text }),
+  /// Удаляет задачу вместе с её подстроками (результаты, контекст).
+  todayRemoveTask: (taskLine: string) => invoke<TodayView>("today_remove_task", { taskLine }),
   vaultSearch: (query: string) => invoke<SearchHit[]>("vault_search", { query }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (s: Settings) =>
